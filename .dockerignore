@@ -1,0 +1,11 @@
+.git
+.venv
+build
+dist
+data
+samples
+frontend/node_modules
+frontend/dist
+__pycache__
+*.lnk
+*.log

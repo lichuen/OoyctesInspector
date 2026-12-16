@@ -1,0 +1,30 @@
+[project]
+name = "egg-measurement-app"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "cellpose>=4.2.1.1",
+    "fastapi>=0.168.1",
+    "joblib>=1.6.0",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "openpyxl>=3.1.5",
+    "pillow>=13.0.0",
+    "pyinstaller>=6.22.3",
+    "python-multipart>=0.0.34",
+    "pywebview>=6.2.1",
+    "scikit-image>=0.26.0",
+    "scikit-learn>=1.10.0",
+    "scipy>=1.18.1",
+    "tifffile>=2026.12.12",
+    "uvicorn[standard]>=0.57.0",
+]
+
+[project.scripts]
+egg-measurement-app = "egg_measurement_app:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
