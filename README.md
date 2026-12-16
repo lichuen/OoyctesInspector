@@ -1,21 +1,16 @@
----
-title: OocytesInspector
-emoji: 🔬
-colorFrom: teal
-colorTo: slate
-sdk: docker
-app_port: 7860
-pinned: false
----
+# OocytesInspector — H&E Egg Auto-Segmentation & Morphometry
 
-# OocytesInspector (OocyteLab) — H&E Egg Auto-Segmentation & Morphometry
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lichuen/OoyctesInspector/blob/main/OocytesInspector_Colab.ipynb)
 
-A local desktop (`.exe`) and web application for auto-segmenting, staging, and measuring egg/oocyte sizes from H&E-stained histological slide photos using **Cellpose-SAM** (`cellpose>=4.0`, `cpsam_v2`) and a human-in-the-loop **Hybrid Random Forest + MobileNetV3-Small** nucleus classifier.
+A local Windows desktop (`.exe`) and free cloud-GPU web application for auto-segmenting, staging, and measuring egg/oocyte sizes from H&E-stained histological slide photos using **Cellpose-SAM** (`cellpose>=4.0`, `cpsam_v2`) and a human-in-the-loop **Hybrid Random Forest + MobileNetV3-Small** nucleus classifier.
 
-## Live Cloud Deployment (Hugging Face Spaces)
-This repository includes a production multi-stage `Dockerfile` configured for **Hugging Face Spaces (Docker SDK, port 7860)**.
+## Run Online for Free (Google Colab T4 GPU — ~1–2s/slide)
+1. Click the **Open in Colab** badge above (requires only a free Google/Gmail account).
+2. In Colab, verify **Runtime → Change runtime type → T4 GPU**.
+3. Click **Runtime → Run all**, then click the **Open OocytesInspector ↗** button printed in Cell 3.
+4. Projects, slides, and your trained Hybrid ML model are saved permanently to your Google Drive (`MyDrive/OocytesInspector_Data`).
 
-## Quick Start (Standalone Windows `.exe` — No Browser Needed)
+## Quick Start Locally (Standalone Windows `.exe` — No Browser Needed)
 
 Double-click **`OocyteLab.lnk`** in the project root, or launch:
 
