@@ -1,5 +1,7 @@
-﻿# OocyteLab — One-click launcher (Windows PowerShell)
-# Starts the FastAPI backend (which serves the built React app) and opens the browser.
+﻿# OocyteLab — Local browser launcher (Windows PowerShell)
+param(
+    [int]$Port = 8000
+)
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -12,10 +14,12 @@ if (-not (Test-Path "frontend\dist\index.html")) {
     Pop-Location
 }
 
-Write-Host "Starting OocyteLab at http://127.0.0.1:8000 ..." -ForegroundColor Green
+$url = "http://127.0.0.1:$Port"
+Write-Host "Starting OocyteLab at $url ..." -ForegroundColor Green
 Start-Job -ScriptBlock {
+    param($targetUrl)
     Start-Sleep -Seconds 2
-    Start-Process "http://127.0.0.1:8000"
-} | Out-Null
+    Start-Process $targetUrl
+} -ArgumentList $url | Out-Null
 
-uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
+uv run uvicorn backend.main:app --host 127.0.0.1 --port $Port

@@ -44,14 +44,51 @@ export const api = {
       method: 'DELETE',
     }),
 
-  uploadSlides: (projectId: string, files: FileList | File[]) => {
+  uploadSlides: (
+    projectId: string,
+    files: FileList | File[],
+    autoSegment = false,
+    maxDim?: number
+  ) => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append('files', f));
-    return request<SlideData[]>(`/api/projects/${projectId}/slides`, {
+    const params = new URLSearchParams();
+    if (autoSegment) params.set('auto_segment', 'true');
+    if (maxDim) params.set('max_dim', String(maxDim));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request<SlideData[]>(`/api/projects/${projectId}/slides${qs}`, {
       method: 'POST',
       body: fd,
     });
   },
+
+  importFolder: (
+    projectId: string,
+    folder_path: string,
+    recursive: boolean,
+    auto_segment: boolean,
+    settings?: SegmentationSettings
+  ) =>
+    request<{
+      imported_count: number;
+      skipped_count: number;
+      project: ProjectDetail;
+      first_slide: SlideData | null;
+    }>(`/api/projects/${projectId}/import-folder`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folder_path,
+        recursive,
+        auto_segment,
+        settings: settings ?? null,
+      }),
+    }),
+
+  cancelBatch: () =>
+    request<{ ok: boolean; cancelled_queued: number }>('/api/batch/cancel', {
+      method: 'POST',
+    }),
 
   getSlide: (projectId: string, slideId: string) =>
     request<SlideData>(`/api/projects/${projectId}/slides/${slideId}`),

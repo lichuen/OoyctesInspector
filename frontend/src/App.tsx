@@ -3,10 +3,13 @@ import {
   Cpu,
   Download,
   FileSpreadsheet,
+  FolderInput,
+  FolderOpen,
   FolderPlus,
   Image as ImageIcon,
   Microscope,
   PlayCircle,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -26,6 +29,16 @@ import type {
   SystemStatus,
 } from './types';
 
+const IMAGE_EXT_RE = /\.(tif|tiff|png|jpg|jpeg)$/i;
+const UPLOAD_CHUNK_SIZE = 5;
+
+function formatEta(sec: number | null | undefined): string {
+  if (!sec || sec <= 0) return '';
+  if (sec < 60) return `~${Math.round(sec)}s left`;
+  const mins = Math.ceil(sec / 60);
+  return `~${mins}m left`;
+}
+
 export default function App() {
   const [projects, setProjects] = useState<ProjectDetail[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
@@ -38,13 +51,24 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [showNewProjModal, setShowNewProjModal] = useState(false);
   const [newProjName, setNewProjName] = useState('');
-  const [uploading, setUploading] = useState(false);
+
+  // Batch upload & folder import state
+  const [autoSegmentOnUpload, setAutoSegmentOnUpload] = useState(true);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [showImportFolderModal, setShowImportFolderModal] = useState(false);
+  const [folderPathInput, setFolderPathInput] = useState('');
+  const [folderRecursive, setFolderRecursive] = useState(false);
+  const [importingFolder, setImportingFolder] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   }, []);
 
   const loadProjects = useCallback(async (selectId?: string) => {
@@ -100,13 +124,15 @@ export default function App() {
     }
   }, [activeProject?.project_id]);
 
+  // Poll live status + active slide while batch queue is busy
   useEffect(() => {
     const hasBusy =
       activeProject?.slides.some(
         (s) => s.status === 'queued' || s.status === 'running'
       ) ||
       activeSlide?.status === 'queued' ||
-      activeSlide?.status === 'running';
+      activeSlide?.status === 'running' ||
+      (status?.batch_progress?.remaining ?? 0) > 0;
 
     if (!hasBusy) return;
 
@@ -130,12 +156,12 @@ export default function App() {
           }
         }
       } catch {
-        // ignore transient errors
+        // ignore transient polling errors
       }
     }, 2000);
 
     return () => clearInterval(timer);
-  }, [activeProject, activeSlide, refreshProject, notify]);
+  }, [activeProject, activeSlide, status?.batch_progress?.remaining, refreshProject, notify]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -152,22 +178,104 @@ export default function App() {
     }
   };
 
-  const handleUploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !activeProject) return;
-    setUploading(true);
+  // Chunked batch upload (5 slides/request so 100+ slides never time out on Colab/proxy)
+  const handleUploadFiles = async (fileList: FileList | File[] | null) => {
+    if (!fileList || !activeProject) return;
+    const validFiles = Array.from(fileList).filter((f) => IMAGE_EXT_RE.test(f.name));
+    if (validFiles.length === 0) {
+      notify('No supported image files (.tif, .tiff, .png, .jpg) selected');
+      return;
+    }
+
+    setUploadProgress({ done: 0, total: validFiles.length });
+    const recDim = status?.recommended_max_dim ?? 512;
+    let firstCreated: SlideData | null = null;
+    let uploadedCount = 0;
+
     try {
-      const created = await api.uploadSlides(activeProject.project_id, files);
+      for (let i = 0; i < validFiles.length; i += UPLOAD_CHUNK_SIZE) {
+        const chunk = validFiles.slice(i, i + UPLOAD_CHUNK_SIZE);
+        const created = await api.uploadSlides(
+          activeProject.project_id,
+          chunk,
+          autoSegmentOnUpload,
+          recDim
+        );
+        if (!firstCreated && created.length > 0) {
+          firstCreated = created[0];
+        }
+        uploadedCount += created.length;
+        setUploadProgress({ done: uploadedCount, total: validFiles.length });
+      }
+
       await refreshProject(activeProject.project_id);
-      if (created.length > 0) {
-        setActiveSlide(created[0]);
+      const st = await api.getStatus();
+      setStatus(st);
+      if (firstCreated && !activeSlide) {
+        setActiveSlide(firstCreated);
+        setSelectedEggId(null);
+      } else if (firstCreated && validFiles.length === 1) {
+        setActiveSlide(firstCreated);
         setSelectedEggId(null);
       }
-      notify(`Added ${created.length} slide${created.length > 1 ? 's' : ''} (metadata parsed)`);
+
+      notify(
+        autoSegmentOnUpload
+          ? `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} & queued Cellpose-SAM`
+          : `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} (metadata parsed)`
+      );
     } catch (err) {
-      notify(`Upload failed: ${(err as Error).message}`);
+      notify(`Batch upload stopped at ${uploadedCount}/${validFiles.length}: ${(err as Error).message}`);
     } finally {
-      setUploading(false);
+      setUploadProgress(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      if (folderInputRef.current) folderInputRef.current.value = '';
+    }
+  };
+
+  const handleImportFolderPath = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject || !folderPathInput.trim()) return;
+    setImportingFolder(true);
+    try {
+      const res = await api.importFolder(
+        activeProject.project_id,
+        folderPathInput.trim(),
+        folderRecursive,
+        autoSegmentOnUpload,
+        activeSlide?.settings
+      );
+      setActiveProject(res.project);
+      setProjects((prev) =>
+        prev.map((p) => (p.project_id === res.project.project_id ? res.project : p))
+      );
+      if (res.first_slide && !activeSlide) {
+        setActiveSlide(res.first_slide);
+      }
+      const st = await api.getStatus();
+      setStatus(st);
+      setShowImportFolderModal(false);
+      notify(
+        `Imported ${res.imported_count} slides${
+          autoSegmentOnUpload ? ' & queued Cellpose-SAM' : ''
+        }`
+      );
+    } catch (err) {
+      notify(`Folder import failed: ${(err as Error).message}`);
+    } finally {
+      setImportingFolder(false);
+    }
+  };
+
+  const handleCancelBatch = async () => {
+    try {
+      const res = await api.cancelBatch();
+      const st = await api.getStatus();
+      setStatus(st);
+      if (activeProject) await refreshProject(activeProject.project_id);
+      notify(`Stopped queue (${res.cancelled_queued} queued slides cancelled)`);
+    } catch (err) {
+      notify((err as Error).message);
     }
   };
 
@@ -195,25 +303,37 @@ export default function App() {
       );
       setActiveSlide(updated);
       await refreshProject(activeProject.project_id);
+      const st = await api.getStatus();
+      setStatus(st);
       notify('Queued slide for Cellpose-SAM');
     } catch (err) {
       notify((err as Error).message);
     }
   };
 
-  const handleBatchRun = async () => {
+  const handleBatchRun = async (rerunAll = false) => {
     if (!activeProject) return;
     try {
+      const slideIds = rerunAll
+        ? activeProject.slides.map((s) => s.slide_id)
+        : undefined;
       const detail = await api.batchSegment(
         activeProject.project_id,
-        activeSlide?.settings
+        activeSlide?.settings,
+        slideIds
       );
       setActiveProject(detail);
       if (activeSlide) {
         const s = await api.getSlide(activeProject.project_id, activeSlide.slide_id);
         setActiveSlide(s);
       }
-      notify('Queued pending slides for batch Cellpose-SAM');
+      const st = await api.getStatus();
+      setStatus(st);
+      notify(
+        rerunAll
+          ? `Queued all ${activeProject.slides.length} slides for batch Cellpose-SAM`
+          : 'Queued pending slides for batch Cellpose-SAM'
+      );
     } catch (err) {
       notify((err as Error).message);
     }
@@ -395,7 +515,6 @@ export default function App() {
     notify('Filters applied');
   };
 
-  // Human-in-the-loop ML actions
   const handleLabelEgg = async (eggId: number, label: MLClass) => {
     if (!activeProject || !activeSlide) return;
     try {
@@ -463,7 +582,6 @@ export default function App() {
     notify('ML model reset');
   };
 
-  // Metadata & Assessment actions
   const handleSaveMetadata = async (metadata: SlideMetadata) => {
     if (!activeProject || !activeSlide) return;
     const updated = await api.updateMetadata(
@@ -499,6 +617,8 @@ export default function App() {
 
   const pendingCount =
     activeProject?.slides.filter((s) => s.status === 'pending').length ?? 0;
+  const batchProg = status?.batch_progress;
+  const batchBusy = (batchProg?.remaining ?? 0) > 0;
 
   return (
     <div className="app-shell">
@@ -514,7 +634,7 @@ export default function App() {
 
           <select
             className="select"
-            style={{ minWidth: 210 }}
+            style={{ minWidth: 200 }}
             value={activeProject?.project_id ?? ''}
             onChange={(e) => {
               const p = projects.find((item) => item.project_id === e.target.value);
@@ -539,27 +659,59 @@ export default function App() {
         </div>
 
         <div className="topbar-right">
-          {status && (
-            <span
+          {batchBusy && batchProg ? (
+            <div
+              className="tabular"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 6,
-                fontSize: '0.8rem',
-                color: 'var(--text-muted)',
-                marginRight: 4,
+                gap: 8,
+                background: 'var(--accent-soft)',
+                border: '1px solid var(--accent)',
+                padding: '3px 8px',
+                borderRadius: 6,
+                fontSize: '0.78rem',
+                color: 'var(--accent)',
+                fontWeight: 500,
               }}
             >
-              <Cpu size={14} />
-              {status.cuda_available ? `GPU (${status.gpu_name})` : 'CPU mode'}
-              {status.active_job ? ' · Segmenting...' : ''}
-            </span>
+              <span>
+                Batch {batchProg.completed}/{batchProg.total}
+                {batchProg.eta_sec ? ` · ${formatEta(batchProg.eta_sec)}` : ''}
+              </span>
+              <button
+                className="btn btn-danger btn-sm"
+                style={{ height: 22, padding: '0 6px', fontSize: '0.72rem' }}
+                onClick={handleCancelBatch}
+                title="Cancel remaining queued slides"
+              >
+                <Square size={10} />
+                Stop
+              </button>
+            </div>
+          ) : (
+            status && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: '0.8rem',
+                  color: status.cuda_available ? 'var(--accent)' : 'var(--text-muted)',
+                  fontWeight: status.cuda_available ? 600 : 400,
+                  marginRight: 4,
+                }}
+              >
+                <Cpu size={14} />
+                {status.cuda_available ? `GPU (${status.gpu_name})` : 'CPU mode'}
+              </span>
+            )
           )}
 
-          {pendingCount > 0 && (
-            <button className="btn btn-sm" onClick={handleBatchRun}>
+          {pendingCount > 0 && !batchBusy && (
+            <button className="btn btn-primary btn-sm" onClick={() => handleBatchRun(false)}>
               <PlayCircle size={14} />
-              Run {pendingCount} pending
+              Batch run ({pendingCount})
             </button>
           )}
 
@@ -602,23 +754,99 @@ export default function App() {
 
       {/* Main 3-Pane Workbench */}
       <div className="workbench">
-        {/* Left Sidebar: Slides */}
-        <aside className="sidebar-left">
-          <div className="panel-header">
-            <span className="panel-title">Slides</span>
-            <button
-              className="btn btn-primary btn-sm"
-              disabled={uploading || !activeProject}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload size={13} />
-              {uploading ? 'Adding...' : 'Add slides'}
-            </button>
+        {/* Left Sidebar: Slides + Batch Upload */}
+        <aside
+          className="sidebar-left"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragOver(true);
+          }}
+          onDragLeave={() => setIsDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragOver(false);
+            handleUploadFiles(e.dataTransfer.files);
+          }}
+          style={
+            isDragOver
+              ? { outline: '2px dashed var(--accent)', outlineOffset: -4, background: 'var(--accent-soft)' }
+              : undefined
+          }
+        >
+          <div
+            className="panel-header"
+            style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span className="panel-title">Slides ({activeProject?.slides.length ?? 0})</span>
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={!!uploadProgress || !activeProject}
+                onClick={() => fileInputRef.current?.click()}
+                title="Select one or multiple slide images"
+              >
+                <Upload size={13} />
+                Add files
+              </button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+              <button
+                className="btn btn-sm"
+                disabled={!!uploadProgress || !activeProject}
+                onClick={() => folderInputRef.current?.click()}
+                title="Upload an entire folder of slides from your computer"
+              >
+                <FolderOpen size={13} />
+                Add folder
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!!uploadProgress || !activeProject}
+                onClick={() => setShowImportFolderModal(true)}
+                title="Import instantly from a local folder path or Google Drive path (Colab)"
+              >
+                <FolderInput size={13} />
+                Import path
+              </button>
+            </div>
+
+            <label className="checkbox-row" style={{ fontSize: '0.76rem' }}>
+              <input
+                type="checkbox"
+                checked={autoSegmentOnUpload}
+                onChange={(e) => setAutoSegmentOnUpload(e.target.checked)}
+              />
+              Auto-run Cellpose-SAM on upload
+            </label>
+
+            {uploadProgress && (
+              <div style={{ fontSize: '0.76rem', color: 'var(--accent)' }} className="tabular">
+                Uploading {uploadProgress.done} / {uploadProgress.total}...
+                <div className="ml-progress-track" style={{ marginTop: 4 }}>
+                  <div
+                    className="ml-progress-fill"
+                    style={{
+                      width: `${Math.round((100 * uploadProgress.done) / Math.max(1, uploadProgress.total))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             <input
               ref={fileInputRef}
               type="file"
               multiple
               accept=".tif,.tiff,.png,.jpg,.jpeg"
+              style={{ display: 'none' }}
+              onChange={(e) => handleUploadFiles(e.target.files)}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              webkitdirectory=""
               style={{ display: 'none' }}
               onChange={(e) => handleUploadFiles(e.target.files)}
             />
@@ -634,7 +862,8 @@ export default function App() {
                   fontSize: '0.8125rem',
                 }}
               >
-                No slides yet. Click <strong>Add slides</strong> to load JPG, PNG, or TIFF images.
+                Drop slide images here, click <strong>Add folder</strong> for batch upload, or use{' '}
+                <strong>Import path</strong> for instant local / Google Drive import.
               </div>
             )}
 
@@ -776,6 +1005,72 @@ export default function App() {
               </button>
               <button type="submit" className="btn btn-primary">
                 Create
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Import Folder Path Modal (instant local / Google Drive batch import) */}
+      {showImportFolderModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowImportFolderModal(false)}
+        >
+          <form
+            className="modal-card"
+            style={{ width: 440 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleImportFolderPath}
+          >
+            <div className="panel-title">Batch import from folder path</div>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+              Imports all <code>.tif</code>, <code>.png</code>, and <code>.jpg</code> slides directly from disk with zero browser upload overhead.
+              <br />
+              Local example: <code>C:\Users\...\Slides</code>
+              <br />
+              Colab Drive example: <code>/content/drive/MyDrive/Slides</code>
+            </p>
+            <div className="field">
+              <label className="label">Folder path</label>
+              <input
+                className="input"
+                autoFocus
+                placeholder="/content/drive/MyDrive/MySlides  or  C:\Slides"
+                value={folderPathInput}
+                onChange={(e) => setFolderPathInput(e.target.value)}
+              />
+            </div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={folderRecursive}
+                onChange={(e) => setFolderRecursive(e.target.checked)}
+              />
+              Include subfolders recursively
+            </label>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={autoSegmentOnUpload}
+                onChange={(e) => setAutoSegmentOnUpload(e.target.checked)}
+              />
+              Auto-queue all imported slides for Cellpose-SAM
+            </label>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowImportFolderModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={importingFolder || !folderPathInput.trim()}
+              >
+                {importingFolder ? 'Importing...' : 'Import slides'}
               </button>
             </div>
           </form>

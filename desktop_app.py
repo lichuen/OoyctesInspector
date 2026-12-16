@@ -42,8 +42,8 @@ def _bootstrap_stdio_and_logging() -> Path:
     return log_path
 
 
-def _find_free_port(preferred: int = 8765) -> int:
-    for port in (preferred, 0):
+def _find_free_port(preferred: int = 8000) -> int:
+    for port in (preferred, 8765, 0):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             try:
                 s.bind(("127.0.0.1", port))
@@ -76,7 +76,8 @@ def main() -> int:
         from backend.main import app
         from backend.paths import get_user_data_root, is_frozen
 
-        port = _find_free_port(preferred=8765)
+        preferred_port = int(os.environ.get("OOCYTELAB_PORT", os.environ.get("PORT", "8000")))
+        port = _find_free_port(preferred=preferred_port)
         base_url = f"http://127.0.0.1:{port}"
         logging.info(
             "Starting OocyteLab desktop backend on %s (frozen=%s, data=%s)",

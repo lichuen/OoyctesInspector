@@ -21,6 +21,10 @@ class CellposeSAMSegmenter:
         self._lock = threading.Lock()
         self._model = None
         self._use_gpu = torch.cuda.is_available()
+        self._use_bf16 = bool(
+            self._use_gpu and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+        )
+        self._run_count = 0
 
     @property
     def device_info(self) -> dict:
@@ -29,16 +33,17 @@ class CellposeSAMSegmenter:
             "cuda_available": self._use_gpu,
             "gpu_name": torch.cuda.get_device_name(0) if self._use_gpu else None,
             "model_loaded": self._model is not None,
+            "recommended_max_dim": 1024 if self._use_gpu else 512,
         }
 
     def _get_model(self):
         if self._model is None:
             from cellpose import models
 
-            # On CPU without native AVX-512 BF16, float32 is 10x+ faster than bfloat16
+            # Only use bfloat16 on GPUs with native BF16 support (Ampere+); T4 & CPUs run faster in float32
             self._model = models.CellposeModel(
                 gpu=self._use_gpu,
-                use_bfloat16=self._use_gpu,
+                use_bfloat16=self._use_bf16,
             )
         return self._model
 
@@ -86,10 +91,13 @@ class CellposeSAMSegmenter:
                 diameter=settings.diameter,
                 flow_threshold=settings.flow_threshold,
                 cellprob_threshold=settings.cellprob_threshold,
-                batch_size=8 if self._use_gpu else 1,
+                batch_size=16 if self._use_gpu else 1,
                 tile_overlap=0.1 if self._use_gpu else 0.05,
             )
             runtime_sec = round(time.time() - t0, 2)
+            self._run_count += 1
+            if self._use_gpu and self._run_count % 10 == 0:
+                torch.cuda.empty_cache()
 
         eggs = masks_to_eggs(
             masks=masks,

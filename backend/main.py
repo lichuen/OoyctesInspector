@@ -55,6 +55,11 @@ app.add_middleware(
 
 _job_queue: queue.Queue[tuple[str, str, SegmentationSettings]] = queue.Queue()
 _active_job: Optional[tuple[str, str]] = None
+_active_filename: Optional[str] = None
+_batch_total: int = 0
+_batch_completed: int = 0
+_batch_runtimes: list[float] = []
+_cancelled_slides: set[tuple[str, str]] = set()
 _queue_lock = threading.Lock()
 
 
@@ -68,14 +73,34 @@ class TrainMLRequest(BaseModel):
     repredict_project: bool = False
 
 
+class ImportFolderRequest(BaseModel):
+    folder_path: str
+    recursive: bool = False
+    auto_segment: bool = True
+    settings: Optional[SegmentationSettings] = None
+
+
 def _worker_loop() -> None:
-    global _active_job
+    global _active_job, _active_filename, _batch_completed, _batch_total
     while True:
         project_id, slide_id, settings = _job_queue.get()
         try:
             with _queue_lock:
+                if (project_id, slide_id) in _cancelled_slides:
+                    _cancelled_slides.discard((project_id, slide_id))
+                    try:
+                        s_cancel = storage.load_slide(project_id, slide_id)
+                        if s_cancel.status == "queued":
+                            s_cancel.status = "pending"
+                            storage.save_slide(project_id, s_cancel)
+                    except Exception:
+                        pass
+                    continue
                 _active_job = (project_id, slide_id)
+
             slide = storage.load_slide(project_id, slide_id)
+            with _queue_lock:
+                _active_filename = slide.filename
             slide.status = "running"
             slide.error_message = None
             slide.settings = settings
@@ -103,6 +128,11 @@ def _worker_loop() -> None:
             slide.runtime_sec = runtime_sec
             slide.error_message = None
             storage.save_slide(project_id, slide)
+            with _queue_lock:
+                _batch_completed += 1
+                _batch_runtimes.append(runtime_sec)
+                if len(_batch_runtimes) > 20:
+                    _batch_runtimes.pop(0)
         except Exception as exc:
             try:
                 slide = storage.load_slide(project_id, slide_id)
@@ -111,9 +141,15 @@ def _worker_loop() -> None:
                 storage.save_slide(project_id, slide)
             except Exception:
                 pass
+            with _queue_lock:
+                _batch_completed += 1
         finally:
             with _queue_lock:
                 _active_job = None
+                _active_filename = None
+                if _job_queue.empty():
+                    _batch_total = 0
+                    _batch_completed = 0
             _job_queue.task_done()
 
 
@@ -122,11 +158,15 @@ _worker_thread.start()
 
 
 def _enqueue_slide(project_id: str, slide_id: str, settings: SegmentationSettings) -> SlideData:
+    global _batch_total
     slide = storage.load_slide(project_id, slide_id)
     slide.status = "queued"
     slide.error_message = None
     slide.settings = settings
     storage.save_slide(project_id, slide)
+    with _queue_lock:
+        _cancelled_slides.discard((project_id, slide_id))
+        _batch_total += 1
     _job_queue.put((project_id, slide_id, settings))
     return slide
 
@@ -134,12 +174,65 @@ def _enqueue_slide(project_id: str, slide_id: str, settings: SegmentationSetting
 @app.get("/api/status")
 def get_status():
     with _queue_lock:
-        active = {"project_id": _active_job[0], "slide_id": _active_job[1]} if _active_job else None
+        active = (
+            {
+                "project_id": _active_job[0],
+                "slide_id": _active_job[1],
+                "filename": _active_filename,
+            }
+            if _active_job
+            else None
+        )
+        qsize = _job_queue.qsize()
+        avg_sec = (
+            round(sum(_batch_runtimes) / len(_batch_runtimes), 1)
+            if _batch_runtimes
+            else None
+        )
+        remaining = qsize + (1 if active else 0)
+        eta_sec = round(avg_sec * remaining, 0) if (avg_sec and remaining > 0) else None
+        batch_progress = {
+            "total": _batch_total,
+            "completed": _batch_completed,
+            "remaining": remaining,
+            "avg_sec_per_slide": avg_sec,
+            "eta_sec": eta_sec,
+        }
     return {
         **segmenter.device_info,
-        "queue_size": _job_queue.qsize(),
+        "queue_size": qsize,
         "active_job": active,
+        "batch_progress": batch_progress,
     }
+
+
+@app.post("/api/batch/cancel")
+def cancel_batch_queue():
+    """Cancel all queued (not yet running) slides in the batch queue."""
+    global _batch_total, _batch_completed
+    cancelled = 0
+    drained: list[tuple[str, str, SegmentationSettings]] = []
+    with _queue_lock:
+        while True:
+            try:
+                item = _job_queue.get_nowait()
+                drained.append(item)
+                _job_queue.task_done()
+            except queue.Empty:
+                break
+        for pid, sid, _ in drained:
+            _cancelled_slides.add((pid, sid))
+            cancelled += 1
+            try:
+                s = storage.load_slide(pid, sid)
+                if s.status == "queued":
+                    s.status = "pending"
+                    storage.save_slide(pid, s)
+            except Exception:
+                pass
+        _batch_total = 1 if _active_job else 0
+        _batch_completed = 0
+    return {"ok": True, "cancelled_queued": cancelled}
 
 
 # ---------------- Projects ----------------
@@ -182,20 +275,76 @@ def update_presets(project_id: str, presets: list[ScalePreset]):
 # ---------------- Slides & Metadata / Assessment ----------------
 
 @app.post("/api/projects/{project_id}/slides", response_model=list[SlideData])
-async def upload_slides(project_id: str, files: list[UploadFile] = File(...)):
+async def upload_slides(
+    project_id: str,
+    files: list[UploadFile] = File(...),
+    auto_segment: bool = Query(default=False),
+    max_dim: Optional[int] = Query(default=None),
+):
     try:
         storage.load_project_meta(project_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Project not found")
 
     created: list[SlideData] = []
+    rec_dim = max_dim or segmenter.device_info["recommended_max_dim"]
     for f in files:
         content = await f.read()
         if not content:
             continue
-        slide = storage.add_slide_from_bytes(project_id, f.filename or "slide.tif", content)
+        slide = storage.add_slide_from_bytes(project_id, Path(f.filename or "slide.tif").name, content)
+        slide.settings.max_dim = rec_dim
+        storage.save_slide(project_id, slide)
+        if auto_segment:
+            slide = _enqueue_slide(project_id, slide.slide_id, slide.settings)
         created.append(slide)
     return created
+
+
+@app.post("/api/projects/{project_id}/import-folder")
+def import_folder(project_id: str, req: ImportFolderRequest):
+    """Import all TIFF/PNG/JPG slides directly from a local Windows path or Colab Google Drive path."""
+    try:
+        storage.load_project_meta(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    folder = Path(req.folder_path.strip().strip('"').strip("'")).expanduser()
+    if not folder.exists() or not folder.is_dir():
+        raise HTTPException(status_code=400, detail=f"Folder not found: {folder}")
+
+    exts = {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
+    iterator = folder.rglob("*") if req.recursive else folder.iterdir()
+    img_files = sorted(
+        [p for p in iterator if p.is_file() and p.suffix.lower() in exts],
+        key=lambda p: p.name.lower(),
+    )
+    if not img_files:
+        raise HTTPException(status_code=400, detail="No .tif/.tiff/.png/.jpg images found in that folder")
+
+    default_settings = req.settings or SegmentationSettings(
+        max_dim=segmenter.device_info["recommended_max_dim"]
+    )
+
+    imported: list[SlideData] = []
+    skipped: list[str] = []
+    for p in img_files:
+        try:
+            slide = storage.add_slide_from_bytes(project_id, p.name, p.read_bytes())
+            slide.settings = default_settings.model_copy()
+            storage.save_slide(project_id, slide)
+            if req.auto_segment:
+                slide = _enqueue_slide(project_id, slide.slide_id, slide.settings)
+            imported.append(slide)
+        except Exception:
+            skipped.append(p.name)
+
+    return {
+        "imported_count": len(imported),
+        "skipped_count": len(skipped),
+        "project": storage.get_project_detail(project_id),
+        "first_slide": imported[0] if imported else None,
+    }
 
 
 @app.get("/api/projects/{project_id}/slides/{slide_id}", response_model=SlideData)

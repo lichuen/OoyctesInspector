@@ -113,13 +113,23 @@ export interface ProjectDetail {
   slides: SlideSummary[];
 }
 
+export interface BatchProgress {
+  total: number;
+  completed: number;
+  remaining: number;
+  avg_sec_per_slide: number | null;
+  eta_sec: number | null;
+}
+
 export interface SystemStatus {
   device: 'cpu' | 'cuda';
   cuda_available: boolean;
   gpu_name: string | null;
   model_loaded: boolean;
+  recommended_max_dim: number;
   queue_size: number;
-  active_job: { project_id: string; slide_id: string } | null;
+  active_job: { project_id: string; slide_id: string; filename?: string } | null;
+  batch_progress?: BatchProgress;
 }
 
 export interface MLModelStatus {
