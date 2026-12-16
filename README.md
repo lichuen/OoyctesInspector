@@ -1,8 +1,21 @@
-# OocyteLab — H&E Egg Auto-Segmentation & Morphometry
+---
+title: OocytesInspector
+emoji: 🔬
+colorFrom: teal
+colorTo: slate
+sdk: docker
+app_port: 7860
+pinned: false
+---
 
-A local desktop & web application for auto-segmenting, staging, and measuring egg/oocyte sizes from H&E-stained histological slide photos using **Cellpose-SAM** (`cellpose>=4.0`, `cpsam_v2`) and a human-in-the-loop **Hybrid Random Forest + MobileNetV3-Small** nucleus classifier.
+# OocytesInspector (OocyteLab) — H&E Egg Auto-Segmentation & Morphometry
 
-## Quick Start (Standalone Desktop `.exe` — No Browser Needed)
+A local desktop (`.exe`) and web application for auto-segmenting, staging, and measuring egg/oocyte sizes from H&E-stained histological slide photos using **Cellpose-SAM** (`cellpose>=4.0`, `cpsam_v2`) and a human-in-the-loop **Hybrid Random Forest + MobileNetV3-Small** nucleus classifier.
+
+## Live Cloud Deployment (Hugging Face Spaces)
+This repository includes a production multi-stage `Dockerfile` configured for **Hugging Face Spaces (Docker SDK, port 7860)**.
+
+## Quick Start (Standalone Windows `.exe` — No Browser Needed)
 
 Double-click **`OocyteLab.lnk`** in the project root, or launch:
 
@@ -10,13 +23,13 @@ Double-click **`OocyteLab.lnk`** in the project root, or launch:
 .\dist\OocyteLab\OocyteLab.exe
 ```
 
-To rebuild the `.exe` after any code edits:
+To rebuild the `.exe` after code edits:
 
 ```powershell
 .\build_exe.ps1
 ```
 
-## Browser Mode (Optional)
+## Local Browser Mode
 
 ```powershell
 .\start_app.ps1
