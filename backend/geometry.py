@@ -116,67 +116,101 @@ def _compute_feret_axes(
     orientation_rad: float,
     min_x: int,
     min_y: int,
+    nucleus_polygon: Optional[list[list[float]]] = None,
 ) -> tuple[list[list[float]], float, list[list[float]], float]:
     """Compute publication-standard Feret GMD axes strictly inside the segmented oocyte mask:
-    - D_max: longest straight internal chord connecting two boundary points.
-    - D_perp: longest internal chord strictly perpendicular to D_max crossing D_max.
+    - If a visible nucleus is present, D_max is the longest internal straight chord
+      that cuts directly through the nucleus center.
+    - Otherwise, D_max is the longest internal straight Feret chord.
+    - D_perp is the longest internal chord strictly perpendicular (90 deg) to D_max.
     GMD = sqrt(D_max * D_perp).
     """
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        ux, uy = math.sin(orientation_rad), math.cos(orientation_rad)
-        maj_line, maj_len, mid_l = _clipped_chord(mask, cx_l, cy_l, ux, uy, min_x, min_y)
-        min_line, min_len, _ = _clipped_chord(mask, mid_l[0], mid_l[1], -uy, ux, min_x, min_y)
-        return maj_line, maj_len, min_line, min_len
+    maj_line: Optional[list[list[float]]] = None
+    maj_len = 0.0
+    ux = 1.0
+    uy = 0.0
+    anchor_x = cx_l
+    anchor_y = cy_l
 
-    cnt = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-    n_cnt = len(cnt)
+    # 1. If a nucleus polygon exists, find the longest internal chord cutting through the nucleus
+    if nucleus_polygon and len(nucleus_polygon) >= 3:
+        npts = np.array(nucleus_polygon, dtype=np.float64)
+        nx_l = float(npts[:, 0].mean()) - min_x
+        ny_l = float(npts[:, 1].mean()) - min_y
+        bh, bw = mask.shape[:2]
+        # Ensure nucleus anchor lies inside the egg mask
+        ix_n = int(np.clip(round(nx_l), 0, bw - 1))
+        iy_n = int(np.clip(round(ny_l), 0, bh - 1))
+        if mask[iy_n, ix_n] > 0:
+            best_len = -1.0
+            best_line = None
+            best_u = (1.0, 0.0)
+            # Sweep 180 orientations (1-degree step) through the nucleus center
+            for deg in range(180):
+                rad = math.radians(deg)
+                dux, duy = math.cos(rad), math.sin(rad)
+                line_c, len_c, _ = _clipped_chord(mask, nx_l, ny_l, dux, duy, min_x, min_y)
+                if len_c > best_len:
+                    best_len = len_c
+                    best_line = line_c
+                    best_u = (dux, duy)
+            if best_line is not None and best_len >= 2.0:
+                maj_line = best_line
+                maj_len = best_len
+                ux, uy = best_u
+                anchor_x, anchor_y = nx_l, ny_l
 
-    # Sample up to 96 evenly spaced boundary points + convex hull vertices for exact Feret tips
-    if n_cnt > 96:
-        idx = np.linspace(0, n_cnt - 1, 96, dtype=int)
-        sample_pts = cnt[idx]
-    else:
-        sample_pts = cnt
+    # 2. If no nucleus was detected, compute standard longest internal Feret chord
+    if maj_line is None:
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            ux, uy = math.sin(orientation_rad), math.cos(orientation_rad)
+            maj_line, maj_len, mid_l = _clipped_chord(mask, cx_l, cy_l, ux, uy, min_x, min_y)
+            min_line, min_len, _ = _clipped_chord(mask, mid_l[0], mid_l[1], -uy, ux, min_x, min_y)
+            return maj_line, maj_len, min_line, min_len
 
-    hull = cv2.convexHull(cnt.astype(np.float32)).reshape(-1, 2).astype(np.float64)
-    cand_pts = np.vstack([sample_pts, hull]) if len(hull) > 0 else sample_pts
+        cnt = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+        n_cnt = len(cnt)
+        if n_cnt > 96:
+            idx = np.linspace(0, n_cnt - 1, 96, dtype=int)
+            sample_pts = cnt[idx]
+        else:
+            sample_pts = cnt
 
-    # Compute upper-triangle pairwise distances
-    diff = cand_pts[:, None, :] - cand_pts[None, :, :]
-    dist_mat = np.hypot(diff[:, :, 0], diff[:, :, 1])
-    iu, ju = np.triu_indices(len(cand_pts), k=1)
-    pair_dists = dist_mat[iu, ju]
+        hull = cv2.convexHull(cnt.astype(np.float32)).reshape(-1, 2).astype(np.float64)
+        cand_pts = np.vstack([sample_pts, hull]) if len(hull) > 0 else sample_pts
 
-    # Check top longest candidate chords for strict interior validity
-    order = np.argsort(pair_dists)[::-1]
-    best_p1 = None
-    best_p2 = None
-    best_major_len = 0.0
+        diff = cand_pts[:, None, :] - cand_pts[None, :, :]
+        dist_mat = np.hypot(diff[:, :, 0], diff[:, :, 1])
+        iu, ju = np.triu_indices(len(cand_pts), k=1)
+        pair_dists = dist_mat[iu, ju]
 
-    for k in order[:400]:
-        i, j = int(iu[k]), int(ju[k])
-        p1, p2 = cand_pts[i], cand_pts[j]
-        if _segment_inside_mask(mask, p1, p2, min_inside_ratio=0.97):
-            best_p1, best_p2 = p1, p2
-            best_major_len = float(pair_dists[k])
-            break
+        order = np.argsort(pair_dists)[::-1]
+        best_p1 = None
+        best_p2 = None
+        best_major_len = 0.0
 
-    if best_p1 is None or best_p2 is None or best_major_len < 2.0:
-        # Fallback to centroid-clipped principal axis
-        ux, uy = math.sin(orientation_rad), math.cos(orientation_rad)
-        maj_line, maj_len, mid_l = _clipped_chord(mask, cx_l, cy_l, ux, uy, min_x, min_y)
-        min_line, min_len, _ = _clipped_chord(mask, mid_l[0], mid_l[1], -uy, ux, min_x, min_y)
-        return maj_line, maj_len, min_line, min_len
+        for k in order[:400]:
+            i, j = int(iu[k]), int(ju[k])
+            p1, p2 = cand_pts[i], cand_pts[j]
+            if _segment_inside_mask(mask, p1, p2, min_inside_ratio=0.97):
+                best_p1, best_p2 = p1, p2
+                best_major_len = float(pair_dists[k])
+                break
 
-    # Re-clip the chosen Feret line strictly against mask so endpoints lie exact on mask pixels
-    ux = (best_p2[0] - best_p1[0]) / best_major_len
-    uy = (best_p2[1] - best_p1[1]) / best_major_len
-    mid_x = (best_p1[0] + best_p2[0]) / 2.0
-    mid_y = (best_p1[1] + best_p2[1]) / 2.0
-    maj_line, maj_len, _ = _clipped_chord(mask, mid_x, mid_y, ux, uy, min_x, min_y)
+        if best_p1 is None or best_p2 is None or best_major_len < 2.0:
+            ux, uy = math.sin(orientation_rad), math.cos(orientation_rad)
+            maj_line, maj_len, mid_l = _clipped_chord(mask, cx_l, cy_l, ux, uy, min_x, min_y)
+            min_line, min_len, _ = _clipped_chord(mask, mid_l[0], mid_l[1], -uy, ux, min_x, min_y)
+            return maj_line, maj_len, min_line, min_len
 
-    # Sweep perpendicular chords across the major chord [10%..90%] to find max perpendicular width
+        ux = (best_p2[0] - best_p1[0]) / best_major_len
+        uy = (best_p2[1] - best_p1[1]) / best_major_len
+        anchor_x = (best_p1[0] + best_p2[0]) / 2.0
+        anchor_y = (best_p1[1] + best_p2[1]) / 2.0
+        maj_line, maj_len, _ = _clipped_chord(mask, anchor_x, anchor_y, ux, uy, min_x, min_y)
+
+    # 3. Sweep perpendicular chords (strictly 90 deg to maj_line) across [12%..88%] of maj_line
     px_u, py_u = -uy, ux
     p1_loc = np.array([maj_line[0][0] - min_x, maj_line[0][1] - min_y], dtype=np.float64)
     p2_loc = np.array([maj_line[1][0] - min_x, maj_line[1][1] - min_y], dtype=np.float64)
@@ -192,9 +226,10 @@ def _compute_feret_axes(
             best_min_line = c_line
 
     if best_min_line is None or best_min_len <= 0:
-        best_min_line, best_min_len, _ = _clipped_chord(mask, mid_x, mid_y, px_u, py_u, min_x, min_y)
+        best_min_line, best_min_len, _ = _clipped_chord(mask, anchor_x, anchor_y, px_u, py_u, min_x, min_y)
 
-    if best_min_len > maj_len:
+    # Only swap if no nucleus constraint was active (when nucleus is present, keep the nucleus-cutting line as major_line)
+    if not (nucleus_polygon and len(nucleus_polygon) >= 3) and best_min_len > maj_len:
         maj_line, best_min_line = best_min_line, maj_line
         maj_len, best_min_len = best_min_len, maj_len
 
@@ -304,25 +339,46 @@ def apply_manual_axes(
     minor_line: list[list[float]],
     scale_um_per_px: float,
 ) -> EggObject:
-    """Apply user-adjusted major/minor axis endpoints and recompute Feret GMD."""
-    d1 = math.hypot(major_line[1][0] - major_line[0][0], major_line[1][1] - major_line[0][1])
-    d2 = math.hypot(minor_line[1][0] - minor_line[0][0], minor_line[1][1] - minor_line[0][1])
-    if d2 > d1:
-        major_line, minor_line = minor_line, major_line
-        d1, d2 = d2, d1
+    """Apply user-adjusted major/minor axis endpoints, strictly orthogonalized at 90 degrees."""
+    a0 = np.array(major_line[0], dtype=np.float64)
+    a1 = np.array(major_line[1], dtype=np.float64)
+    b0 = np.array(minor_line[0], dtype=np.float64)
+    b1 = np.array(minor_line[1], dtype=np.float64)
 
-    major_um = d1 * scale_um_per_px
-    minor_um = d2 * scale_um_per_px
+    d1 = float(np.hypot(a1[0] - a0[0], a1[1] - a0[1]))
+    d2_raw = float(np.hypot(b1[0] - b0[0], b1[1] - b0[1]))
+
+    # Enforce mathematical 90-degree perpendicularity of minor_line to major_line
+    if d1 > 1e-3 and d2_raw > 1e-3:
+        u_maj = (a1 - a0) / d1
+        u_perp = np.array([-u_maj[1], u_maj[0]], dtype=np.float64)
+        if float(np.dot(u_perp, b1 - b0)) < 0:
+            u_perp = -u_perp
+        b_mid = 0.5 * (b0 + b1)
+        # Project minor midpoint onto major line to keep intersection clean, preserve exact length
+        s = float(np.clip(np.dot(b_mid - a0, u_maj), 0.0, d1))
+        inter = a0 + s * u_maj
+        t0 = float(np.dot(b0 - inter, u_perp))
+        t1 = float(np.dot(b1 - inter, u_perp))
+        b0 = inter + t0 * u_perp
+        b1 = inter + t1 * u_perp
+
+    d2 = float(np.hypot(b1[0] - b0[0], b1[1] - b0[1]))
+    major_px = max(d1, d2)
+    minor_px = min(d1, d2)
+    major_um = major_px * scale_um_per_px
+    minor_um = minor_px * scale_um_per_px
+
     egg.axes_source = "manual"
-    egg.major_line = [[round(p[0], 1), round(p[1], 1)] for p in major_line]
-    egg.minor_line = [[round(p[0], 1), round(p[1], 1)] for p in minor_line]
-    egg.major_axis_px = round(d1, 1)
-    egg.minor_axis_px = round(d2, 1)
+    egg.major_line = [[round(float(a0[0]), 1), round(float(a0[1]), 1)], [round(float(a1[0]), 1), round(float(a1[1]), 1)]]
+    egg.minor_line = [[round(float(b0[0]), 1), round(float(b0[1]), 1)], [round(float(b1[0]), 1), round(float(b1[1]), 1)]]
+    egg.major_axis_px = round(major_px, 1)
+    egg.minor_axis_px = round(minor_px, 1)
     egg.major_axis_um = round(major_um, 2)
     egg.minor_axis_um = round(minor_um, 2)
     egg.mean_diameter_um = round((major_um + minor_um) / 2.0, 2)
     egg.geom_mean_diameter_um = round(math.sqrt(max(0.0, major_um * minor_um)), 2)
-    egg.aspect_ratio = round((d1 / d2) if d2 > 0 else 1.0, 3)
+    egg.aspect_ratio = round((major_px / minor_px) if minor_px > 0 else 1.0, 3)
     return egg
 
 
@@ -368,6 +424,14 @@ def compute_egg_metrics(
     cy = cy_l + min_y
     cx = cx_l + min_x
 
+    # Detect nucleus BEFORE computing Feret axes so the longest axis cuts through the nucleus
+    if img_rgb is not None:
+        has_nuc, nuc_poly = detect_nucleus(img_rgb, egg.polygon)
+        egg.has_nucleus = has_nuc
+        egg.nucleus_polygon = nuc_poly
+        if egg.ml_class is None:
+            egg.ml_class = "oocyte_nucleus" if has_nuc else "oocyte_no_nucleus"
+
     if (
         preserve_manual_axes
         and egg.axes_source == "manual"
@@ -381,7 +445,13 @@ def compute_egg_metrics(
     else:
         egg.axes_source = "auto"
         major_line, major_px, minor_line, minor_px = _compute_feret_axes(
-            mask, cx_l, cy_l, float(p.orientation), min_x, min_y
+            mask,
+            cx_l,
+            cy_l,
+            float(p.orientation),
+            min_x,
+            min_y,
+            nucleus_polygon=egg.nucleus_polygon if egg.nucleus_polygon else None,
         )
 
     if major_px <= 0:
@@ -390,14 +460,16 @@ def compute_egg_metrics(
         minor_px = major_px
 
     area_um2 = area_px * (scale_um_per_px ** 2)
-    major_um = major_px * scale_um_per_px
-    minor_um = minor_px * scale_um_per_px
+    d_max_px = max(major_px, minor_px)
+    d_min_px = min(major_px, minor_px)
+    major_um = d_max_px * scale_um_per_px
+    minor_um = d_min_px * scale_um_per_px
     mean_d_um = (major_um + minor_um) / 2.0
     geom_d_um = math.sqrt(max(0.0, major_um * minor_um))
     equiv_d_um = 2.0 * math.sqrt(area_um2 / math.pi) if area_um2 > 0 else 0.0
     circularity = (4.0 * math.pi * area_px / (perimeter_px ** 2)) if perimeter_px > 0 else 0.0
     circularity = min(1.0, max(0.0, circularity))
-    aspect_ratio = (major_px / minor_px) if minor_px > 0 else 1.0
+    aspect_ratio = (d_max_px / d_min_px) if d_min_px > 0 else 1.0
 
     touches_border = bool(
         pts[:, 0].min() <= border_margin
@@ -406,21 +478,13 @@ def compute_egg_metrics(
         or pts[:, 1].max() >= img_height - 1 - border_margin
     )
 
-    if img_rgb is not None:
-        has_nuc, nuc_poly = detect_nucleus(img_rgb, egg.polygon)
-        egg.has_nucleus = has_nuc
-        egg.nucleus_polygon = nuc_poly
-        # Set initial fallback ml_class when no ML prediction exists yet
-        if egg.ml_class is None:
-            egg.ml_class = "oocyte_nucleus" if has_nuc else "oocyte_no_nucleus"
-
     egg.touches_border = touches_border
     egg.centroid = [round(cx, 1), round(cy, 1)]
     egg.area_px = round(area_px, 1)
     egg.area_um2 = round(area_um2, 1)
     egg.perimeter_px = round(perimeter_px, 1)
-    egg.major_axis_px = round(major_px, 1)
-    egg.minor_axis_px = round(minor_px, 1)
+    egg.major_axis_px = round(d_max_px, 1)
+    egg.minor_axis_px = round(d_min_px, 1)
     egg.major_axis_um = round(major_um, 2)
     egg.minor_axis_um = round(minor_um, 2)
     egg.mean_diameter_um = round(mean_d_um, 2)

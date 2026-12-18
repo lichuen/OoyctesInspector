@@ -128,11 +128,16 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   } | null>(null);
   const [knownScaleUm, setKnownScaleUm] = useState('100');
 
-  // Draggable axis endpoint state
+  // Draggable axis endpoint state (strictly 90-degree orthogonalized)
   const [axisDrag, setAxisDrag] = useState<{
     handle: AxisHandle;
     majorLine: [number, number][];
     minorLine: [number, number][];
+    // Saved initial orthogonal basis for drift-free 90-deg dragging
+    interFrac: number;
+    t0: number;
+    t1: number;
+    prevPerp: [number, number];
   } | null>(null);
 
   useEffect(() => {
@@ -645,16 +650,42 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
       if (handle) {
         const egg = slide.eggs.find((item) => item.id === handle.eggId);
         if (egg && egg.major_line.length === 2 && egg.minor_line.length === 2) {
+          const a0 = egg.major_line[0];
+          const a1 = egg.major_line[1];
+          const b0 = egg.minor_line[0];
+          const b1 = egg.minor_line[1];
+          const la = Math.max(1e-3, Math.hypot(a1[0] - a0[0], a1[1] - a0[1]));
+          const ux = (a1[0] - a0[0]) / la;
+          const uy = (a1[1] - a0[1]) / la;
+          let px = -uy;
+          let py = ux;
+          if (px * (b1[0] - b0[0]) + py * (b1[1] - b0[1]) < 0) {
+            px = -px;
+            py = -py;
+          }
+          const bmx = 0.5 * (b0[0] + b1[0]);
+          const bmy = 0.5 * (b0[1] + b1[1]);
+          const s = Math.max(0, Math.min(la, (bmx - a0[0]) * ux + (bmy - a0[1]) * uy));
+          const interFrac = s / la;
+          const ix0 = a0[0] + s * ux;
+          const iy0 = a0[1] + s * uy;
+          const t0 = (b0[0] - ix0) * px + (b0[1] - iy0) * py;
+          const t1 = (b1[0] - ix0) * px + (b1[1] - iy0) * py;
+
           setAxisDrag({
             handle,
             majorLine: [
-              [egg.major_line[0][0], egg.major_line[0][1]],
-              [egg.major_line[1][0], egg.major_line[1][1]],
+              [a0[0], a0[1]],
+              [a1[0], a1[1]],
             ],
             minorLine: [
-              [egg.minor_line[0][0], egg.minor_line[0][1]],
-              [egg.minor_line[1][0], egg.minor_line[1][1]],
+              [b0[0], b0[1]],
+              [b1[0], b1[1]],
             ],
+            interFrac,
+            t0,
+            t1,
+            prevPerp: [px, py],
           });
           return;
         }
@@ -708,13 +739,72 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
       setAxisDrag((prev) => {
         if (!prev) return null;
         if (prev.handle.which === 'major') {
+          // Dragging red major endpoint rotates & resizes major freely, and rotates yellow minor strictly at 90 deg
           const nextMajor: [number, number][] = [prev.majorLine[0], prev.majorLine[1]];
           nextMajor[prev.handle.endpointIdx] = pt;
-          return { ...prev, majorLine: nextMajor };
+          const [a0, a1] = nextMajor;
+          const la = Math.hypot(a1[0] - a0[0], a1[1] - a0[1]);
+          if (la < 2) return prev;
+          const ux = (a1[0] - a0[0]) / la;
+          const uy = (a1[1] - a0[1]) / la;
+          let px = -uy;
+          let py = ux;
+          if (px * prev.prevPerp[0] + py * prev.prevPerp[1] < 0) {
+            px = -px;
+            py = -py;
+          }
+          const intX = a0[0] + prev.interFrac * (a1[0] - a0[0]);
+          const intY = a0[1] + prev.interFrac * (a1[1] - a0[1]);
+          const nextMinor: [number, number][] = [
+            [
+              Math.round((intX + prev.t0 * px) * 10) / 10,
+              Math.round((intY + prev.t0 * py) * 10) / 10,
+            ],
+            [
+              Math.round((intX + prev.t1 * px) * 10) / 10,
+              Math.round((intY + prev.t1 * py) * 10) / 10,
+            ],
+          ];
+          return {
+            ...prev,
+            majorLine: nextMajor,
+            minorLine: nextMinor,
+            prevPerp: [px, py],
+          };
         } else {
-          const nextMinor: [number, number][] = [prev.minorLine[0], prev.minorLine[1]];
-          nextMinor[prev.handle.endpointIdx] = pt;
-          return { ...prev, minorLine: nextMinor };
+          // Dragging yellow minor endpoint slides & resizes strictly perpendicular (90 deg) to red major axis
+          const [a0, a1] = prev.majorLine;
+          const la = Math.hypot(a1[0] - a0[0], a1[1] - a0[1]);
+          if (la < 2) return prev;
+          const ux = (a1[0] - a0[0]) / la;
+          const uy = (a1[1] - a0[1]) / la;
+          const [px, py] = prev.prevPerp;
+
+          const s = Math.max(0, Math.min(la, (pt[0] - a0[0]) * ux + (pt[1] - a0[1]) * uy));
+          const tDragged = (pt[0] - a0[0]) * px + (pt[1] - a0[1]) * py;
+          const intX = a0[0] + s * ux;
+          const intY = a0[1] + s * uy;
+
+          const nextT0 = prev.handle.endpointIdx === 0 ? tDragged : prev.t0;
+          const nextT1 = prev.handle.endpointIdx === 1 ? tDragged : prev.t1;
+
+          const nextMinor: [number, number][] = [
+            [
+              Math.round((intX + nextT0 * px) * 10) / 10,
+              Math.round((intY + nextT0 * py) * 10) / 10,
+            ],
+            [
+              Math.round((intX + nextT1 * px) * 10) / 10,
+              Math.round((intY + nextT1 * py) * 10) / 10,
+            ],
+          ];
+          return {
+            ...prev,
+            minorLine: nextMinor,
+            interFrac: s / la,
+            t0: nextT0,
+            t1: nextT1,
+          };
         }
       });
       return;
@@ -1024,7 +1114,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
         {liveAxisInfo && (
           <div className="canvas-banner tabular">
             <span>
-              Major: <strong>{liveAxisInfo.maj.toFixed(1)} µm</strong> · Minor:{' '}
+              90° locked · D_max: <strong>{liveAxisInfo.maj.toFixed(1)} µm</strong> ⊥ D_perp:{' '}
               <strong>{liveAxisInfo.min.toFixed(1)} µm</strong> · Feret GMD:{' '}
               <strong>{liveAxisInfo.gmd.toFixed(1)} µm</strong>
             </span>
