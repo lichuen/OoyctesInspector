@@ -370,15 +370,15 @@ def apply_manual_axes(
     minor_um = minor_px * scale_um_per_px
 
     egg.axes_source = "manual"
-    egg.major_line = [[round(float(a0[0]), 1), round(float(a0[1]), 1)], [round(float(a1[0]), 1), round(float(a1[1]), 1)]]
-    egg.minor_line = [[round(float(b0[0]), 1), round(float(b0[1]), 1)], [round(float(b1[0]), 1), round(float(b1[1]), 1)]]
-    egg.major_axis_px = round(major_px, 1)
-    egg.minor_axis_px = round(minor_px, 1)
-    egg.major_axis_um = round(major_um, 2)
-    egg.minor_axis_um = round(minor_um, 2)
-    egg.mean_diameter_um = round((major_um + minor_um) / 2.0, 2)
-    egg.geom_mean_diameter_um = round(math.sqrt(max(0.0, major_um * minor_um)), 2)
-    egg.aspect_ratio = round((major_px / minor_px) if minor_px > 0 else 1.0, 3)
+    egg.major_line = [[round(float(a0[0]), 2), round(float(a0[1]), 2)], [round(float(a1[0]), 2), round(float(a1[1]), 2)]]
+    egg.minor_line = [[round(float(b0[0]), 2), round(float(b0[1]), 2)], [round(float(b1[0]), 2), round(float(b1[1]), 2)]]
+    egg.major_axis_px = round(major_px, 4)
+    egg.minor_axis_px = round(minor_px, 4)
+    egg.major_axis_um = round(major_um, 4)
+    egg.minor_axis_um = round(minor_um, 4)
+    egg.mean_diameter_um = round((major_um + minor_um) / 2.0, 4)
+    egg.geom_mean_diameter_um = round(math.sqrt(max(0.0, major_um * minor_um)), 4)
+    egg.aspect_ratio = round((major_px / minor_px) if minor_px > 0 else 1.0, 4)
     return egg
 
 
@@ -479,19 +479,19 @@ def compute_egg_metrics(
     )
 
     egg.touches_border = touches_border
-    egg.centroid = [round(cx, 1), round(cy, 1)]
-    egg.area_px = round(area_px, 1)
-    egg.area_um2 = round(area_um2, 1)
-    egg.perimeter_px = round(perimeter_px, 1)
-    egg.major_axis_px = round(d_max_px, 1)
-    egg.minor_axis_px = round(d_min_px, 1)
-    egg.major_axis_um = round(major_um, 2)
-    egg.minor_axis_um = round(minor_um, 2)
-    egg.mean_diameter_um = round(mean_d_um, 2)
-    egg.geom_mean_diameter_um = round(geom_d_um, 2)
-    egg.equiv_diameter_um = round(equiv_d_um, 2)
-    egg.circularity = round(circularity, 3)
-    egg.aspect_ratio = round(aspect_ratio, 3)
+    egg.centroid = [round(cx, 2), round(cy, 2)]
+    egg.area_px = round(area_px, 4)
+    egg.area_um2 = round(area_um2, 4)
+    egg.perimeter_px = round(perimeter_px, 4)
+    egg.major_axis_px = round(d_max_px, 4)
+    egg.minor_axis_px = round(d_min_px, 4)
+    egg.major_axis_um = round(major_um, 4)
+    egg.minor_axis_um = round(minor_um, 4)
+    egg.mean_diameter_um = round(mean_d_um, 4)
+    egg.geom_mean_diameter_um = round(geom_d_um, 4)
+    egg.equiv_diameter_um = round(equiv_d_um, 4)
+    egg.circularity = round(circularity, 4)
+    egg.aspect_ratio = round(aspect_ratio, 4)
     egg.major_line = major_line
     egg.minor_line = minor_line
     return egg

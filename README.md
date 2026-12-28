@@ -1,6 +1,10 @@
 # OocytesInspector — H&E Egg Auto-Segmentation & Morphometry
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lichuen/OoyctesInspector/blob/main/OocytesInspector_Colab.ipynb)
+**Option A — Direct Colab Proxy (No Cloudflare, most reliable):**  
+[![Open In Colab (Direct)](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lichuen/OoyctesInspector/blob/main/OocytesInspector_Colab_Direct.ipynb)
+
+**Option B — Public Cloudflare URL (open on other laptops without Google login):**  
+[![Open In Colab (Cloudflare)](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/lichuen/OoyctesInspector/blob/main/OocytesInspector_Colab.ipynb)
 
 A local Windows desktop (`.exe`) and free cloud-GPU web application for auto-segmenting, staging, and measuring egg/oocyte sizes from H&E-stained histological slide photos using **Cellpose-SAM** (`cellpose>=4.0`, `cpsam_v2`) and a human-in-the-loop **Hybrid Random Forest + MobileNetV3-Small** nucleus classifier.
 

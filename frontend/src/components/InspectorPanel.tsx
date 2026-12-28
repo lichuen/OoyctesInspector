@@ -647,9 +647,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
               <div className="stat-box">
                 <div className="stat-label">Mean Feret GMD</div>
-                <div className="stat-value">
+                <div className="stat-value" style={{ fontSize: '0.92rem' }}>
                   {meanGeom !== null
-                    ? `${meanGeom.toFixed(1)}${sdGeom !== null ? ` ± ${sdGeom.toFixed(1)}` : ''} µm`
+                    ? `${meanGeom.toFixed(4)}${sdGeom !== null ? ` ± ${sdGeom.toFixed(4)}` : ''} µm`
                     : '—'}
                 </div>
               </div>
@@ -661,7 +661,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
               <div className="stat-box">
                 <div className="stat-label">Scale</div>
-                <div className="stat-value">{slide.scale_um_per_px.toFixed(3)} µm/px</div>
+                <div className="stat-value">{slide.scale_um_per_px.toFixed(4)} µm/px</div>
               </div>
             </div>
 
@@ -827,30 +827,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </div>
 
                 {/* Feret GMD metrics */}
-                <div className="field-row tabular" style={{ fontSize: '0.8rem' }}>
+                <div className="field-row tabular" style={{ fontSize: '0.78rem' }}>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>Feret GMD: </span>
-                    <strong>{selectedEgg.geom_mean_diameter_um.toFixed(1)} µm</strong>
+                    <strong>{selectedEgg.geom_mean_diameter_um.toFixed(4)} µm</strong>
                   </div>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>Mean Ø: </span>
-                    {selectedEgg.mean_diameter_um.toFixed(1)} µm
+                    {selectedEgg.mean_diameter_um.toFixed(4)} µm
                   </div>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>D_max: </span>
-                    {selectedEgg.major_axis_um.toFixed(1)} µm
+                    {selectedEgg.major_axis_um.toFixed(4)} µm
                   </div>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>D_perp: </span>
-                    {selectedEgg.minor_axis_um.toFixed(1)} µm
+                    {selectedEgg.minor_axis_um.toFixed(4)} µm
                   </div>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>Area: </span>
-                    {selectedEgg.area_um2.toFixed(0)} µm²
+                    {selectedEgg.area_um2.toFixed(4)} µm²
                   </div>
                   <div>
                     <span style={{ color: 'var(--text-muted)' }}>Circ: </span>
-                    {selectedEgg.circularity.toFixed(2)}
+                    {selectedEgg.circularity.toFixed(4)}
                   </div>
                 </div>
 
@@ -900,7 +900,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     >
                       <td>{egg.id}</td>
                       <td>
-                        <strong>{egg.geom_mean_diameter_um.toFixed(1)}</strong>
+                        <strong>{egg.geom_mean_diameter_um.toFixed(4)}</strong>
                       </td>
                       <td>
                         {egg.oogenesis_stage

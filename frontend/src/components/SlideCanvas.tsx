@@ -480,7 +480,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             : '';
           const uncMark = egg.is_uncertain ? ' ?' : '';
           const text = egg.included
-            ? `#${egg.id} · ${egg.geom_mean_diameter_um.toFixed(0)} µm${stShort}${uncMark}`
+            ? `#${egg.id} · ${egg.geom_mean_diameter_um.toFixed(4)} µm${stShort}${uncMark}`
             : `#${egg.id} (ex${uncMark})`;
           const metrics = ctx.measureText(text);
           const padX = 5 * invScale;
@@ -1148,9 +1148,9 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
         {liveAxisInfo && (
           <div className="canvas-banner tabular">
             <span>
-              90° locked · D_max: <strong>{liveAxisInfo.maj.toFixed(1)} µm</strong> ⊥ D_perp:{' '}
-              <strong>{liveAxisInfo.min.toFixed(1)} µm</strong> · Feret GMD:{' '}
-              <strong>{liveAxisInfo.gmd.toFixed(1)} µm</strong>
+              90° locked · D_max: <strong>{liveAxisInfo.maj.toFixed(4)} µm</strong> ⊥ D_perp:{' '}
+              <strong>{liveAxisInfo.min.toFixed(4)} µm</strong> · Feret GMD:{' '}
+              <strong>{liveAxisInfo.gmd.toFixed(4)} µm</strong>
             </span>
           </div>
         )}

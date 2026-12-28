@@ -234,7 +234,7 @@ def slide_to_summary(slide: SlideData) -> SlideSummary:
     inc = [e for e in slide.eggs if e.included]
     unc = [e for e in slide.eggs if e.is_uncertain]
     mean_geom = (
-        round(sum(e.geom_mean_diameter_um for e in inc) / len(inc), 2)
+        round(sum(e.geom_mean_diameter_um for e in inc) / len(inc), 4)
         if inc
         else None
     )
@@ -317,7 +317,7 @@ def render_annotated_overlay(project_id: str, slide_id: str, include_excluded: b
             continue
         cx, cy = int(round(egg.centroid[0])), int(round(egg.centroid[1]))
         st = f" [{STAGE_SHORT.get(egg.oogenesis_stage, egg.oogenesis_stage)}]" if egg.oogenesis_stage else ""
-        label = f"#{egg.id} {egg.geom_mean_diameter_um:.0f}um{st}" if egg.included else f"#{egg.id} (ex)"
+        label = f"#{egg.id} {egg.geom_mean_diameter_um:.4f}um{st}" if egg.included else f"#{egg.id} (ex)"
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
         tx = max(4, min(w - tw - 6, cx - tw // 2))
         ty = max(th + 6, min(h - 6, cy + th // 2))
@@ -410,14 +410,14 @@ def export_project_csv(project_id: str, include_excluded: bool = False) -> str:
                 egg.excluded_reason or "",
                 egg.oogenesis_stage,
                 egg.tag,
-                egg.geom_mean_diameter_um,
-                egg.mean_diameter_um,
-                egg.major_axis_um,
-                egg.minor_axis_um,
-                egg.equiv_diameter_um,
-                egg.area_um2,
-                egg.circularity,
-                egg.aspect_ratio,
+                f"{egg.geom_mean_diameter_um:.4f}",
+                f"{egg.mean_diameter_um:.4f}",
+                f"{egg.major_axis_um:.4f}",
+                f"{egg.minor_axis_um:.4f}",
+                f"{egg.equiv_diameter_um:.4f}",
+                f"{egg.area_um2:.4f}",
+                f"{egg.circularity:.4f}",
+                f"{egg.aspect_ratio:.4f}",
                 egg.axes_source,
                 egg.touches_border,
                 egg.has_nucleus,
@@ -563,24 +563,27 @@ def export_project_excel(project_id: str, include_excluded: bool = False) -> byt
                 "Yes" if egg.included else "No",
                 egg.oogenesis_stage,
                 egg.tag,
-                egg.geom_mean_diameter_um,
-                egg.mean_diameter_um,
-                egg.major_axis_um,
-                egg.minor_axis_um,
-                egg.equiv_diameter_um,
-                egg.area_um2,
-                egg.circularity,
-                egg.aspect_ratio,
+                round(egg.geom_mean_diameter_um, 4),
+                round(egg.mean_diameter_um, 4),
+                round(egg.major_axis_um, 4),
+                round(egg.minor_axis_um, 4),
+                round(egg.equiv_diameter_um, 4),
+                round(egg.area_um2, 4),
+                round(egg.circularity, 4),
+                round(egg.aspect_ratio, 4),
                 egg.axes_source,
                 "Yes" if egg.has_nucleus else "No",
                 egg.ml_class or "",
-                egg.ml_confidence if egg.ml_confidence is not None else "",
+                round(egg.ml_confidence, 4) if egg.ml_confidence is not None else "",
                 egg.human_label or "",
                 "Yes" if egg.touches_border else "No",
-                slide.scale_um_per_px,
+                round(slide.scale_um_per_px, 4),
                 egg.source,
                 egg.note,
             ])
+            row_idx = ws.max_row
+            for c_idx in (11, 12, 13, 14, 15, 16, 17, 18, 25):
+                ws.cell(row=row_idx, column=c_idx).number_format = "0.0000"
 
         stage_counts = Counter(e.oogenesis_stage for e in inc_eggs if e.oogenesis_stage)
         total_graded = sum(stage_counts.values())
@@ -594,13 +597,13 @@ def export_project_excel(project_id: str, include_excluded: bool = False) -> byt
                 m.colony_code,
                 m.slide_code,
                 m.egg_code,
-                slide.scale_um_per_px,
+                round(slide.scale_um_per_px, 4),
                 len(inc_eggs),
                 len(slide.eggs),
-                round(float(gvals.mean()), 2),
-                round(float(gvals.std(ddof=1)), 2) if len(gvals) > 1 else 0.0,
-                round(float(gvals.min()), 2),
-                round(float(gvals.max()), 2),
+                round(float(gvals.mean()), 4),
+                round(float(gvals.std(ddof=1)), 4) if len(gvals) > 1 else 0.0,
+                round(float(gvals.min()), 4),
+                round(float(gvals.max()), 4),
                 stage_counts.get("Stage I", 0),
                 stage_counts.get("Stage II", 0),
                 stage_counts.get("Stage III", 0),
@@ -615,6 +618,9 @@ def export_project_excel(project_id: str, include_excluded: bool = False) -> byt
                 a.slide_quality,
                 a.notes,
             ])
+            s_row = ws_sum.max_row
+            for c_idx in (7, 10, 11, 12, 13):
+                ws_sum.cell(row=s_row, column=c_idx).number_format = "0.0000"
         else:
             ws_sum.append([
                 slide.filename,
@@ -653,10 +659,13 @@ def export_project_excel(project_id: str, include_excluded: bool = False) -> byt
                 m.slide_code,
                 st,
                 len(st_eggs),
-                round(100.0 * len(st_eggs) / max(1, total_graded), 1),
-                round(float(vals.mean()), 2),
-                round(float(vals.std(ddof=1)), 2) if len(vals) > 1 else 0.0,
+                round(100.0 * len(st_eggs) / max(1, total_graded), 4),
+                round(float(vals.mean()), 4),
+                round(float(vals.std(ddof=1)), 4) if len(vals) > 1 else 0.0,
             ])
+            st_row = ws_stg.max_row
+            for c_idx in (8, 9, 10):
+                ws_stg.cell(row=st_row, column=c_idx).number_format = "0.0000"
 
     for sheet in (ws, ws_sum, ws_stg):
         for col in sheet.columns:
