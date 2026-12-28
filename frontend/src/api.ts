@@ -93,6 +93,13 @@ export const api = {
   getSlide: (projectId: string, slideId: string) =>
     request<SlideData>(`/api/projects/${projectId}/slides/${slideId}`),
 
+  restoreSlide: (projectId: string, slideId: string, snapshot: SlideData) =>
+    request<SlideData>(`/api/projects/${projectId}/slides/${slideId}/restore`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshot),
+    }),
+
   deleteSlide: (projectId: string, slideId: string) =>
     request<{ ok: boolean }>(`/api/projects/${projectId}/slides/${slideId}`, {
       method: 'DELETE',

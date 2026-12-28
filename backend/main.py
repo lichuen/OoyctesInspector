@@ -355,6 +355,18 @@ def get_slide(project_id: str, slide_id: str):
         raise HTTPException(status_code=404, detail="Slide not found")
 
 
+@app.put("/api/projects/{project_id}/slides/{slide_id}/restore", response_model=SlideData)
+def restore_slide(project_id: str, slide_id: str, snapshot: SlideData):
+    """Restore a slide to a previous snapshot for Undo/Redo persistence."""
+    try:
+        storage.load_slide(project_id, slide_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Slide not found")
+    snapshot.slide_id = slide_id
+    storage.save_slide(project_id, snapshot)
+    return snapshot
+
+
 @app.delete("/api/projects/{project_id}/slides/{slide_id}")
 def delete_slide(project_id: str, slide_id: str):
     storage.delete_slide(project_id, slide_id)

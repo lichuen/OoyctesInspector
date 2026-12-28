@@ -43,6 +43,8 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectDetail[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
   const [activeSlide, setActiveSlide] = useState<SlideData | null>(null);
+  const [undoStack, setUndoStack] = useState<SlideData[]>([]);
+  const [redoStack, setRedoStack] = useState<SlideData[]>([]);
   const [selectedEggId, setSelectedEggId] = useState<number | null>(null);
   const [tool, setTool] = useState<CanvasTool>('select');
   const [status, setStatus] = useState<SystemStatus | null>(null);
@@ -99,8 +101,88 @@ export default function App() {
   const loadSlide = useCallback(async (projectId: string, slideId: string) => {
     const data = await api.getSlide(projectId, slideId);
     setActiveSlide(data);
+    setUndoStack([]);
+    setRedoStack([]);
     setSelectedEggId(null);
   }, []);
+
+  const commitSlideChange = useCallback((nextSlide: SlideData) => {
+    setActiveSlide((prev) => {
+      if (prev && prev.slide_id === nextSlide.slide_id) {
+        setUndoStack((stack) => [...stack.slice(-39), structuredClone(prev)]);
+        setRedoStack([]);
+      }
+      return nextSlide;
+    });
+  }, []);
+
+  const handleUndo = useCallback(async () => {
+    if (!activeProject || !activeSlide || undoStack.length === 0) return;
+    const prevSnapshot = undoStack[undoStack.length - 1];
+    const currentSnapshot = structuredClone(activeSlide);
+    setUndoStack((stack) => stack.slice(0, -1));
+    setRedoStack((stack) => [...stack.slice(-39), currentSnapshot]);
+    setActiveSlide(prevSnapshot);
+    try {
+      const restored = await api.restoreSlide(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        prevSnapshot
+      );
+      setActiveSlide(restored);
+      await refreshProject(activeProject.project_id);
+      notify('Undid last change');
+    } catch (err) {
+      notify(`Undo failed: ${(err as Error).message}`);
+    }
+  }, [activeProject, activeSlide, undoStack, refreshProject, notify]);
+
+  const handleRedo = useCallback(async () => {
+    if (!activeProject || !activeSlide || redoStack.length === 0) return;
+    const nextSnapshot = redoStack[redoStack.length - 1];
+    const currentSnapshot = structuredClone(activeSlide);
+    setRedoStack((stack) => stack.slice(0, -1));
+    setUndoStack((stack) => [...stack.slice(-39), currentSnapshot]);
+    setActiveSlide(nextSnapshot);
+    try {
+      const restored = await api.restoreSlide(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        nextSnapshot
+      );
+      setActiveSlide(restored);
+      await refreshProject(activeProject.project_id);
+      notify('Redid change');
+    } catch (err) {
+      notify(`Redo failed: ${(err as Error).message}`);
+    }
+  }, [activeProject, activeSlide, redoStack, refreshProject, notify]);
+
+  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z shortcuts (respecting text inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if (
+          e.key.toLowerCase() === 'y' ||
+          (e.key.toLowerCase() === 'z' && e.shiftKey)
+        ) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
 
   useEffect(() => {
     loadProjects().catch((e) => notify(`Failed to connect: ${e.message}`));
@@ -296,11 +378,14 @@ export default function App() {
   const handleRunSegment = async (settings: SegmentationSettings) => {
     if (!activeProject || !activeSlide) return;
     try {
+      const preRunSnapshot = structuredClone(activeSlide);
       const updated = await api.segmentSlide(
         activeProject.project_id,
         activeSlide.slide_id,
         settings
       );
+      setUndoStack((stack) => [...stack.slice(-39), preRunSnapshot]);
+      setRedoStack([]);
       setActiveSlide(updated);
       await refreshProject(activeProject.project_id);
       const st = await api.getStatus();
@@ -353,7 +438,7 @@ export default function App() {
         presetName,
         applyToAll
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
       notify(
         `Scale set to ${umPerPx.toFixed(4)} µm/px${applyToAll ? ' (all slides)' : ''}`
@@ -381,7 +466,7 @@ export default function App() {
             included: !egg.included,
             excluded_reason: !egg.included ? undefined : 'manual',
           });
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
     } catch (err) {
       notify((err as Error).message);
@@ -396,7 +481,7 @@ export default function App() {
         activeSlide.slide_id,
         eggIds
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
       notify(`Merged ${eggIds.length} masks`);
     } catch (err) {
@@ -413,7 +498,7 @@ export default function App() {
         eggId,
         line
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
       notify(`Split egg #${eggId}`);
     } catch (err) {
@@ -429,7 +514,7 @@ export default function App() {
         activeSlide.slide_id,
         polygon
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       const newest = updated.eggs[updated.eggs.length - 1];
       if (newest) setSelectedEggId(newest.id);
       await refreshProject(activeProject.project_id);
@@ -449,7 +534,7 @@ export default function App() {
       eggId,
       patch
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
   };
 
@@ -467,7 +552,7 @@ export default function App() {
         majorLine,
         minorLine
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
     } catch (err) {
       notify((err as Error).message);
@@ -481,7 +566,7 @@ export default function App() {
       activeSlide.slide_id,
       eggId
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
     notify(`Reset egg #${eggId} to auto Feret axes`);
   };
@@ -493,7 +578,7 @@ export default function App() {
       activeSlide.slide_id,
       eggId
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
   };
 
@@ -510,7 +595,7 @@ export default function App() {
       activeSlide.slide_id,
       filters
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
     notify('Filters applied');
   };
@@ -524,7 +609,7 @@ export default function App() {
         eggId,
         label
       );
-      setActiveSlide(res.slide);
+      commitSlideChange(res.slide);
       setMlStatus(res.ml_status);
       await refreshProject(activeProject.project_id);
     } catch (err) {
@@ -541,7 +626,7 @@ export default function App() {
         repredictProject
       );
       setMlStatus(res.ml_status);
-      if (res.slide) setActiveSlide(res.slide);
+      if (res.slide) commitSlideChange(res.slide);
       if (activeProject) await refreshProject(activeProject.project_id);
       const acc =
         res.ml_status.cv_accuracy !== null
@@ -563,7 +648,7 @@ export default function App() {
         activeProject.project_id,
         activeSlide.slide_id
       );
-      setActiveSlide(updated);
+      commitSlideChange(updated);
       await refreshProject(activeProject.project_id);
       notify('Updated slide predictions from ML model');
     } catch (err) {
@@ -589,7 +674,7 @@ export default function App() {
       activeSlide.slide_id,
       metadata
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
   };
 
@@ -599,7 +684,7 @@ export default function App() {
       activeProject.project_id,
       activeSlide.slide_id
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
     notify('Re-parsed metadata from filename');
   };
@@ -611,7 +696,7 @@ export default function App() {
       activeSlide.slide_id,
       assessment
     );
-    setActiveSlide(updated);
+    commitSlideChange(updated);
     await refreshProject(activeProject.project_id);
   };
 
@@ -945,6 +1030,12 @@ export default function App() {
             handleUpdateEgg(eggId, { oogenesis_stage: stage })
           }
           onQuickLabel={handleLabelEgg}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          undoCount={undoStack.length}
+          redoCount={redoStack.length}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
         />
 
         {/* Right Inspector */}

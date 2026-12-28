@@ -8,9 +8,11 @@ import {
   Merge,
   MousePointer2,
   Pentagon,
+  Redo2,
   Ruler,
   Scissors,
   Trash2,
+  Undo2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -35,6 +37,12 @@ interface SlideCanvasProps {
   ) => void;
   onQuickStage: (eggId: number, stage: string) => void;
   onQuickLabel: (eggId: number, label: MLClass) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  onUndo: () => void;
+  onRedo: () => void;
 }
 
 const PALETTE = [
@@ -90,6 +98,12 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   onUpdateEggAxes,
   onQuickStage,
   onQuickLabel,
+  canUndo,
+  canRedo,
+  undoCount,
+  redoCount,
+  onUndo,
+  onRedo,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1020,6 +1034,26 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           >
             <Ruler size={15} />
             Scale bar
+          </button>
+          <div className="tool-divider" />
+          <button
+            className="tool-btn"
+            disabled={!canUndo}
+            style={!canUndo ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
+            onClick={onUndo}
+            title={`Undo (Ctrl+Z)${undoCount > 0 ? ` — ${undoCount} step${undoCount > 1 ? 's' : ''}` : ''}`}
+          >
+            <Undo2 size={15} />
+            Undo
+          </button>
+          <button
+            className="tool-btn"
+            disabled={!canRedo}
+            style={!canRedo ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
+            onClick={onRedo}
+            title={`Redo (Ctrl+Y)${redoCount > 0 ? ` — ${redoCount} step${redoCount > 1 ? 's' : ''}` : ''}`}
+          >
+            <Redo2 size={15} />
           </button>
         </div>
 
