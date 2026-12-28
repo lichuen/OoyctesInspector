@@ -1042,6 +1042,7 @@ export default function App() {
         <InspectorPanel
           project={activeProject}
           slide={activeSlide}
+          systemStatus={status}
           mlStatus={mlStatus}
           trainingML={trainingML}
           selectedEggId={selectedEggId}

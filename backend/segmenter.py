@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import threading
 import time
 from pathlib import Path
@@ -28,11 +29,19 @@ class CellposeSAMSegmenter:
 
     @property
     def device_info(self) -> dict:
+        try:
+            cp_ver = importlib.metadata.version("cellpose")
+        except Exception:
+            cp_ver = "unknown"
+        pretrained = getattr(self._model, "pretrained_model", None) if self._model is not None else None
+        model_name = Path(str(pretrained)).name if pretrained else "cpsam"
         return {
             "device": "cuda" if self._use_gpu else "cpu",
             "cuda_available": self._use_gpu,
             "gpu_name": torch.cuda.get_device_name(0) if self._use_gpu else None,
             "model_loaded": self._model is not None,
+            "cellpose_version": cp_ver,
+            "cellpose_model": model_name,
             "recommended_max_dim": 1024 if self._use_gpu else 512,
         }
 

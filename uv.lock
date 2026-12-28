@@ -53,7 +53,7 @@ wheels = [
 
 [[package]]
 name = "cellpose"
-version = "4.2.1.1"
+version = "4.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastremap" },
@@ -70,9 +70,9 @@ dependencies = [
     { name = "torchvision" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0c/e4/3d4606883a5489b86fa6ab5f65b9d0a243810f64efb934033fe425089d5a/cellpose-4.2.1.1.tar.gz", hash = "sha256:229eedea3977184202b2c87b3bd41c609facd742c7203bb4ad3cebd7b6bc6839", size = 4441350, upload-time = "2026-06-14T14:25:15.082Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/e8/ebd998a465bdf8f3281426698812e1ecc0ee158f4fd82ec9faf236949768/cellpose-4.3.tar.gz", hash = "sha256:90cb516de32657906e5be9642369d51c37f21059989b14acfe7916e28e793153", size = 4448719, upload-time = "2026-12-22T02:29:50.207Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/20/d9d1fa1abffc8dab4381116ea0d91e8f8e4315acc038b76679608c097649/cellpose-4.2.1.1-py3-none-any.whl", hash = "sha256:6c5c5159fd459115bee390ffb01d94d5e1006b97c211bf3c1a7b37d5395a1a13", size = 203334, upload-time = "2026-06-14T14:25:13.797Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/39/a8d4c3b66d5c1b958a70bed5336e38babf54c01b1003978ab5961191e0b1/cellpose-4.3-py3-none-any.whl", hash = "sha256:702f83370f3c7cdd5740da601475d5f0df469274734b8a7bc8b4cc2f6ef23ab7", size = 203725, upload-time = "2026-12-22T02:29:48.605Z" },
 ]
 
 [[package]]

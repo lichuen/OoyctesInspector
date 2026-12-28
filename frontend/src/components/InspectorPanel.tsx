@@ -23,11 +23,13 @@ import type {
   SegmentationSettings,
   SlideData,
   SlideMetadata,
+  SystemStatus,
 } from '../types';
 
 interface InspectorPanelProps {
   project: ProjectDetail | null;
   slide: SlideData | null;
+  systemStatus: SystemStatus | null;
   mlStatus: MLModelStatus | null;
   trainingML: boolean;
   selectedEggId: number | null;
@@ -99,6 +101,7 @@ const SPERMARY_STATUSES = ['None', 'Early', 'Maturing', 'Pre-spawning', 'Mature'
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   project,
   slide,
+  systemStatus,
   mlStatus,
   trainingML,
   selectedEggId,
@@ -455,7 +458,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {/* Cellpose-SAM Settings */}
             <div className="section">
               <div className="section-title">
-                <span>Cellpose-SAM</span>
+                <span>
+                  Cellpose-SAM
+                  {systemStatus?.cellpose_version && (
+                    <span
+                      className="tabular"
+                      style={{
+                        fontSize: '0.74rem',
+                        color: 'var(--text-muted)',
+                        fontWeight: 500,
+                        marginLeft: 6,
+                      }}
+                    >
+                      v{systemStatus.cellpose_version}
+                      {systemStatus.cellpose_model ? ` · ${systemStatus.cellpose_model}` : ''}
+                    </span>
+                  )}
+                </span>
                 <SlidersHorizontal size={14} color="var(--text-muted)" />
               </div>
 

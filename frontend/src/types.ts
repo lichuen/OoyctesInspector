@@ -126,6 +126,8 @@ export interface SystemStatus {
   cuda_available: boolean;
   gpu_name: string | null;
   model_loaded: boolean;
+  cellpose_version?: string;
+  cellpose_model?: string;
   recommended_max_dim: number;
   queue_size: number;
   active_job: { project_id: string; slide_id: string; filename?: string } | null;
