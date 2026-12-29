@@ -3,6 +3,7 @@ import type {
   MLModelStatus,
   OogenesisAssessment,
   ProjectDetail,
+  ScalePreset,
   SegmentationSettings,
   SlideData,
   SlideMetadata,
@@ -42,6 +43,24 @@ export const api = {
   deleteProject: (projectId: string) =>
     request<{ ok: boolean }>(`/api/projects/${projectId}`, {
       method: 'DELETE',
+    }),
+
+  updatePresets: (projectId: string, presets: ScalePreset[]) =>
+    request<ProjectDetail>(`/api/projects/${projectId}/presets`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(presets),
+    }),
+
+  detectScaleBar: (projectId: string, slideId: string) =>
+    request<{
+      found: boolean;
+      line?: [[number, number], [number, number]];
+      pixel_length?: number;
+      has_ticks?: boolean;
+      confidence?: number;
+    }>(`/api/projects/${projectId}/slides/${slideId}/detect-scale-bar`, {
+      method: 'POST',
     }),
 
   uploadSlides: (

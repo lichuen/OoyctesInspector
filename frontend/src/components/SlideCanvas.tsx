@@ -30,6 +30,8 @@ interface SlideCanvasProps {
   onSplitEgg: (eggId: number, line: [number, number][]) => void;
   onAddEgg: (polygon: [number, number][]) => void;
   onCalibrateScale: (pixelLength: number, knownUm: number, applyToAll: boolean) => void;
+  onSaveScaleAsPreset: (umPerPx: number) => void;
+  detectedScaleBar: { x1: number; y1: number; x2: number; y2: number; seq: number } | null;
   onUpdateEggAxes: (
     eggId: number,
     majorLine: [number, number][],
@@ -95,6 +97,8 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   onSplitEgg,
   onAddEgg,
   onCalibrateScale,
+  onSaveScaleAsPreset,
+  detectedScaleBar,
   onUpdateEggAxes,
   onQuickStage,
   onQuickLabel,
@@ -162,6 +166,31 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     setAxisDrag(null);
     if (tool !== 'scale_bar') setScaleLine(null);
   }, [tool, slide?.slide_id]);
+
+  // Populate scaleLine and zoom in cleanly when Auto-detect scale bar finds a printed bar
+  useEffect(() => {
+    if (!detectedScaleBar) return;
+    setScaleLine({
+      x1: detectedScaleBar.x1,
+      y1: detectedScaleBar.y1,
+      x2: detectedScaleBar.x2,
+      y2: detectedScaleBar.y2,
+      finalized: true,
+    });
+    const container = containerRef.current;
+    if (container) {
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      const mx = (detectedScaleBar.x1 + detectedScaleBar.x2) / 2;
+      const my = (detectedScaleBar.y1 + detectedScaleBar.y2) / 2;
+      const zoom = 1.6;
+      setView({
+        scale: zoom,
+        x: cw / 2 - mx * zoom,
+        y: ch / 2 - my * zoom,
+      });
+    }
+  }, [detectedScaleBar]);
 
   const fitToView = useCallback(() => {
     const container = containerRef.current;
@@ -1231,22 +1260,27 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           <div className="canvas-banner">
             {!scaleLine?.finalized ? (
               <span>
-                Drag a line along the printed scale bar (hold Shift to snap horizontal)
+                Drag a line along the printed scale bar (hold Shift to snap horizontal; zoom in 200%+ for sub-pixel accuracy)
               </span>
             ) : (
               <>
                 <span className="tabular">
-                  Measured <strong>{scalePixelDist.toFixed(1)} px</strong> =
+                  Measured <strong>{scalePixelDist.toFixed(2)} px</strong> =
                 </span>
                 <input
                   className="input tabular"
-                  style={{ width: 82, height: 28 }}
+                  style={{ width: 78, height: 28 }}
                   type="number"
                   step="any"
                   value={knownScaleUm}
                   onChange={(e) => setKnownScaleUm(e.target.value)}
                 />
                 <span>µm</span>
+                {parseFloat(knownScaleUm) > 0 && scalePixelDist > 0 && (
+                  <span className="tabular" style={{ color: '#94a3b8', fontSize: '0.78rem' }}>
+                    ({(parseFloat(knownScaleUm) / scalePixelDist).toFixed(6)} µm/px)
+                  </span>
+                )}
                 <button
                   className="btn btn-primary btn-sm"
                   onClick={() => {
@@ -1272,6 +1306,18 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
                   }}
                 >
                   Apply to all
+                </button>
+                <button
+                  className="btn btn-sm"
+                  title="Save this calibrated µm/px as a reusable Objective Preset"
+                  onClick={() => {
+                    const um = parseFloat(knownScaleUm);
+                    if (um > 0 && scalePixelDist > 0) {
+                      onSaveScaleAsPreset(Number((um / scalePixelDist).toFixed(6)));
+                    }
+                  }}
+                >
+                  Save preset
                 </button>
                 <button className="btn btn-sm" onClick={() => setScaleLine(null)}>
                   Redo

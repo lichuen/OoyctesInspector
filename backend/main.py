@@ -21,6 +21,7 @@ from backend.geometry import (
 from backend.metadata_parser import parse_slide_filename
 from backend.ml_classifier import ml_classifier
 from backend.paths import get_frontend_dist_dir
+from backend.scale_bar import detect_printed_scale_bar
 from backend.models import (
     AddEggRequest,
     ApplyFiltersRequest,
@@ -267,7 +268,8 @@ def update_presets(project_id: str, presets: list[ScalePreset]):
         meta = storage.load_project_meta(project_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Project not found")
-    meta.presets = presets
+    saved = storage.save_global_presets(presets)
+    meta.presets = saved
     storage.save_project_meta(meta)
     return storage.get_project_detail(project_id)
 
@@ -422,6 +424,20 @@ def update_slide_assessment(project_id: str, slide_id: str, assessment: Oogenesi
     slide.assessment = assessment
     storage.save_slide(project_id, slide)
     return slide
+
+
+@app.post("/api/projects/{project_id}/slides/{slide_id}/detect-scale-bar")
+def detect_scale_bar(project_id: str, slide_id: str):
+    """Auto-detect a microscope-burned horizontal scale bar on the slide."""
+    try:
+        img_path = storage.get_slide_image_path(project_id, slide_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Slide image not found")
+    rgb = segmenter.load_rgb_image(img_path)
+    result = detect_printed_scale_bar(rgb)
+    if not result:
+        return {"found": False}
+    return {"found": True, **result}
 
 
 @app.put("/api/projects/{project_id}/slides/{slide_id}/scale", response_model=SlideData)

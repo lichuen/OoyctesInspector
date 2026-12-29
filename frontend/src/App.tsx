@@ -23,6 +23,7 @@ import type {
   MLModelStatus,
   OogenesisAssessment,
   ProjectDetail,
+  ScalePreset,
   SegmentationSettings,
   SlideData,
   SlideMetadata,
@@ -64,6 +65,22 @@ export default function App() {
   const [folderPathInput, setFolderPathInput] = useState('');
   const [folderRecursive, setFolderRecursive] = useState(false);
   const [importingFolder, setImportingFolder] = useState(false);
+
+  // Objective Stage-Micrometer Presets & Auto Scale-Bar state
+  const [showPresetsModal, setShowPresetsModal] = useState(false);
+  const [presetsDraft, setPresetsDraft] = useState<ScalePreset[]>([]);
+  const [calcName, setCalcName] = useState('10x Objective');
+  const [calcUm, setCalcUm] = useState('100');
+  const [calcPx, setCalcPx] = useState('');
+  const [savingPresets, setSavingPresets] = useState(false);
+  const [detectingScaleBar, setDetectingScaleBar] = useState(false);
+  const [detectedScaleBar, setDetectedScaleBar] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    seq: number;
+  } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -453,8 +470,75 @@ export default function App() {
     knownUm: number,
     applyToAll: boolean
   ) => {
-    const umPerPx = Number((knownUm / pixelLength).toFixed(5));
-    handleUpdateScale(umPerPx, `Calibrated (${umPerPx.toFixed(3)} µm/px)`, applyToAll);
+    const umPerPx = Number((knownUm / pixelLength).toFixed(6));
+    handleUpdateScale(umPerPx, `Calibrated (${umPerPx.toFixed(4)} µm/px)`, applyToAll);
+  };
+
+  const handleOpenPresetsModal = (prefillUmPerPx?: number) => {
+    if (!activeProject) return;
+    const base = activeProject.presets.map((p) => ({ ...p }));
+    if (prefillUmPerPx && prefillUmPerPx > 0) {
+      base.push({
+        name: `Objective (${prefillUmPerPx.toFixed(4)} µm/px)`,
+        um_per_px: prefillUmPerPx,
+      });
+    }
+    setPresetsDraft(base);
+    setShowPresetsModal(true);
+  };
+
+  const handleSavePresets = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProject) return;
+    const valid = presetsDraft.filter((p) => p.name.trim() && p.um_per_px > 0);
+    if (valid.length === 0) {
+      notify('Keep at least one valid objective preset');
+      return;
+    }
+    setSavingPresets(true);
+    try {
+      const updated = await api.updatePresets(activeProject.project_id, valid);
+      setActiveProject(updated);
+      setProjects((prev) =>
+        prev.map((p) => (p.project_id === updated.project_id ? updated : p))
+      );
+      setShowPresetsModal(false);
+      notify(`Saved ${valid.length} objective stage-micrometer presets`);
+    } catch (err) {
+      notify(`Failed to save presets: ${(err as Error).message}`);
+    } finally {
+      setSavingPresets(false);
+    }
+  };
+
+  const handleAutoDetectScaleBar = async () => {
+    if (!activeProject || !activeSlide) return;
+    setDetectingScaleBar(true);
+    try {
+      const res = await api.detectScaleBar(
+        activeProject.project_id,
+        activeSlide.slide_id
+      );
+      if (!res.found || !res.line) {
+        notify('No printed horizontal scale bar found — use Draw bar or Objective Presets');
+        return;
+      }
+      setTool('scale_bar');
+      setDetectedScaleBar({
+        x1: res.line[0][0],
+        y1: res.line[0][1],
+        x2: res.line[1][0],
+        y2: res.line[1][1],
+        seq: Date.now(),
+      });
+      notify(
+        `Detected scale bar (${res.pixel_length?.toFixed(2)} px) — verify µm value and click Apply`
+      );
+    } catch (err) {
+      notify(`Auto-detect failed: ${(err as Error).message}`);
+    } finally {
+      setDetectingScaleBar(false);
+    }
   };
 
   const handleToggleExclude = async (egg: EggObject, permanentDelete: boolean) => {
@@ -1025,6 +1109,8 @@ export default function App() {
           onSplitEgg={handleSplitEgg}
           onAddEgg={handleAddEgg}
           onCalibrateScale={handleCalibrateScale}
+          onSaveScaleAsPreset={(umPerPx) => handleOpenPresetsModal(umPerPx)}
+          detectedScaleBar={detectedScaleBar}
           onUpdateEggAxes={handleUpdateEggAxes}
           onQuickStage={(eggId, stage) =>
             handleUpdateEgg(eggId, { oogenesis_stage: stage })
@@ -1048,6 +1134,9 @@ export default function App() {
           selectedEggId={selectedEggId}
           onSelectEgg={setSelectedEggId}
           onActivateScaleTool={() => setTool('scale_bar')}
+          onAutoDetectScaleBar={handleAutoDetectScaleBar}
+          detectingScaleBar={detectingScaleBar}
+          onOpenPresetsModal={() => handleOpenPresetsModal()}
           onUpdateScale={handleUpdateScale}
           onRunSegment={handleRunSegment}
           onApplyFilters={handleApplyFilters}
@@ -1163,6 +1252,163 @@ export default function App() {
                 disabled={importingFolder || !folderPathInput.trim()}
               >
                 {importingFolder ? 'Importing...' : 'Import slides'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Objective Stage-Micrometer Presets Modal */}
+      {showPresetsModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setShowPresetsModal(false)}
+        >
+          <form
+            className="modal-card"
+            style={{ width: 520, maxHeight: '85vh', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSavePresets}
+          >
+            <div className="panel-title">Objective Stage-Micrometer Presets</div>
+            <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+              Enter your microscope software&apos;s exact calibrated <strong>µm / pixel</strong> for each objective. Saved presets persist globally across all projects.
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {presetsDraft.map((preset, idx) => (
+                <div
+                  key={idx}
+                  style={{ display: 'grid', gridTemplateColumns: '1fr 140px 30px', gap: 6, alignItems: 'center' }}
+                >
+                  <input
+                    className="input"
+                    placeholder="Objective name (e.g. 10x)"
+                    value={preset.name}
+                    onChange={(e) =>
+                      setPresetsDraft((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, name: e.target.value } : item
+                        )
+                      )
+                    }
+                  />
+                  <input
+                    className="input tabular"
+                    type="number"
+                    step="0.000001"
+                    min="0.000001"
+                    placeholder="µm/px"
+                    value={preset.um_per_px}
+                    onChange={(e) =>
+                      setPresetsDraft((prev) =>
+                        prev.map((item, i) =>
+                          i === idx
+                            ? { ...item, um_per_px: parseFloat(e.target.value) || 0 }
+                            : item
+                        )
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm btn-icon"
+                    title="Delete preset"
+                    onClick={() =>
+                      setPresetsDraft((prev) => prev.filter((_, i) => i !== idx))
+                    }
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              style={{ alignSelf: 'flex-start' }}
+              onClick={() =>
+                setPresetsDraft((prev) => [
+                  ...prev,
+                  { name: 'New objective', um_per_px: 0.422 },
+                ])
+              }
+            >
+              + Add objective row
+            </button>
+
+            {/* Stage-micrometer calculator */}
+            <div
+              style={{
+                background: 'var(--bg-subtle)',
+                padding: 10,
+                borderRadius: 6,
+                border: '1px solid var(--border)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                Stage-micrometer calculator (optional)
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px 90px', gap: 6 }}>
+                <input
+                  className="input"
+                  placeholder="Label (e.g. 10x)"
+                  value={calcName}
+                  onChange={(e) => setCalcName(e.target.value)}
+                />
+                <input
+                  className="input tabular"
+                  type="number"
+                  step="any"
+                  placeholder="Known µm"
+                  value={calcUm}
+                  onChange={(e) => setCalcUm(e.target.value)}
+                />
+                <input
+                  className="input tabular"
+                  type="number"
+                  step="any"
+                  placeholder="Pixels"
+                  value={calcPx}
+                  onChange={(e) => setCalcPx(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.78rem' }}>
+                <span className="tabular" style={{ color: 'var(--text-secondary)' }}>
+                  {parseFloat(calcUm) > 0 && parseFloat(calcPx) > 0
+                    ? `= ${(parseFloat(calcUm) / parseFloat(calcPx)).toFixed(6)} µm/px`
+                    : 'Enter known µm and measured pixels'}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!(parseFloat(calcUm) > 0 && parseFloat(calcPx) > 0)}
+                  onClick={() => {
+                    const val = Number((parseFloat(calcUm) / parseFloat(calcPx)).toFixed(6));
+                    const label = `${calcName.trim() || 'Objective'} (${val.toFixed(4)} µm/px)`;
+                    setPresetsDraft((prev) => [...prev, { name: label, um_per_px: val }]);
+                    setCalcPx('');
+                  }}
+                >
+                  Add calculated preset
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowPresetsModal(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={savingPresets}>
+                {savingPresets ? 'Saving...' : 'Save presets'}
               </button>
             </div>
           </form>

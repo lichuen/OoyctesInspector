@@ -9,6 +9,8 @@ import {
   RefreshCw,
   RotateCcw,
   Ruler,
+  ScanLine,
+  Settings2,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -35,6 +37,9 @@ interface InspectorPanelProps {
   selectedEggId: number | null;
   onSelectEgg: (id: number | null) => void;
   onActivateScaleTool: () => void;
+  onAutoDetectScaleBar: () => void;
+  detectingScaleBar: boolean;
+  onOpenPresetsModal: () => void;
   onUpdateScale: (umPerPx: number, presetName: string, applyToAll: boolean) => void;
   onRunSegment: (settings: SegmentationSettings) => void;
   onApplyFilters: (filters: {
@@ -107,6 +112,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   selectedEggId,
   onSelectEgg,
   onActivateScaleTool,
+  onAutoDetectScaleBar,
+  detectingScaleBar,
+  onOpenPresetsModal,
   onUpdateScale,
   onRunSegment,
   onApplyFilters,
@@ -382,8 +390,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span>Scale calibration</span>
                 <button
                   className="btn btn-sm"
+                  onClick={onOpenPresetsModal}
+                  title="Edit & save Objective Stage-Micrometer presets"
+                >
+                  <Settings2 size={13} />
+                  Presets
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <button
+                  className="btn btn-sm"
+                  disabled={detectingScaleBar}
+                  onClick={onAutoDetectScaleBar}
+                  title="Auto-detect the printed horizontal scale bar on this slide"
+                >
+                  {detectingScaleBar ? (
+                    <>
+                      <Loader2 size={13} className="spin" />
+                      Scanning...
+                    </>
+                  ) : (
+                    <>
+                      <ScanLine size={13} />
+                      Auto bar
+                    </>
+                  )}
+                </button>
+                <button
+                  className="btn btn-sm"
                   onClick={onActivateScaleTool}
-                  title="Draw a line along the printed scale bar"
+                  title="Manually draw a line along the printed scale bar"
                 >
                   <Ruler size={13} />
                   Draw bar
@@ -391,7 +428,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               <div className="field">
-                <label className="label">Magnification preset</label>
+                <label className="label">Objective stage-micrometer preset</label>
                 <select
                   className="select"
                   value={
@@ -425,7 +462,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     className="input tabular"
                     style={{ flex: 1 }}
                     type="number"
-                    step="0.001"
+                    step="0.0001"
                     value={scaleInput}
                     onChange={(e) => {
                       setScaleInput(e.target.value);

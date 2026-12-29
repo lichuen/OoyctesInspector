@@ -17,6 +17,7 @@ from backend.metadata_parser import parse_slide_filename
 from backend.models import (
     ProjectDetail,
     ProjectMeta,
+    ScalePreset,
     SlideData,
     SlideSummary,
 )
@@ -25,6 +26,39 @@ from backend.segmenter import segmenter
 
 DATA_ROOT = get_user_data_root() / "projects"
 DATA_ROOT.mkdir(parents=True, exist_ok=True)
+GLOBAL_PRESETS_PATH = get_user_data_root() / "presets.json"
+
+DEFAULT_PRESETS = [
+    ScalePreset(name="4x (1.0550 µm/px)", um_per_px=1.0550),
+    ScalePreset(name="10x (0.4220 µm/px)", um_per_px=0.4220),
+    ScalePreset(name="20x (0.2110 µm/px)", um_per_px=0.2110),
+    ScalePreset(name="40x (0.1055 µm/px)", um_per_px=0.1055),
+]
+
+
+def load_global_presets() -> list[ScalePreset]:
+    if GLOBAL_PRESETS_PATH.exists():
+        try:
+            raw = GLOBAL_PRESETS_PATH.read_text(encoding="utf-8")
+            import json
+            items = json.loads(raw)
+            parsed = [ScalePreset.model_validate(item) for item in items]
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+    return [p.model_copy() for p in DEFAULT_PRESETS]
+
+
+def save_global_presets(presets: list[ScalePreset]) -> list[ScalePreset]:
+    import json
+    clean = [p for p in presets if p.name.strip() and p.um_per_px > 0]
+    if not clean:
+        clean = [p.model_copy() for p in DEFAULT_PRESETS]
+    GLOBAL_PRESETS_PATH.write_text(
+        json.dumps([p.model_dump() for p in clean], indent=2), encoding="utf-8"
+    )
+    return clean
 
 STAGES_ORDERED = ["Stage I", "Stage II", "Stage III", "Stage IV", "Stage V", "Atretic"]
 STAGE_SHORT = {
@@ -83,11 +117,16 @@ def create_project(name: str) -> ProjectDetail:
     (pdir / "previews").mkdir(parents=True, exist_ok=True)
 
     now = _now_iso()
+    presets = load_global_presets()
+    default_preset = next((p for p in presets if "10x" in p.name.lower()), presets[0])
     meta = ProjectMeta(
         project_id=project_id,
         name=name.strip() or "Untitled Project",
         created_at=now,
         updated_at=now,
+        default_scale_um_per_px=default_preset.um_per_px,
+        default_magnification_preset=default_preset.name,
+        presets=presets,
     )
     save_project_meta(meta)
     return get_project_detail(project_id)
