@@ -315,66 +315,72 @@ export default function App() {
   }, [activeProject?.project_id, loadSlide, selectActiveSlide]);
 
   // Poll live status + active slide while batch queue is busy (with cancellation & active-edit protection)
-  useEffect(() => {
-    const hasBusy =
-      activeProject?.slides.some(
-        (s) => s.status === 'queued' || s.status === 'running'
-      ) ||
-      activeSlide?.status === 'queued' ||
-      activeSlide?.status === 'running' ||
-      (status?.batch_progress?.remaining ?? 0) > 0;
+  const projectHasBusySlides = Boolean(
+    activeProject?.slides.some((s) => s.status === 'queued' || s.status === 'running')
+  );
+  const activeSlideBusy =
+    activeSlide?.status === 'queued' || activeSlide?.status === 'running';
+  const queueRemaining = (status?.batch_progress?.remaining ?? 0) > 0;
+  const hasBusy = projectHasBusySlides || activeSlideBusy || queueRemaining;
 
+  useEffect(() => {
     if (!hasBusy) return;
 
     let cancelled = false;
+    let inFlight = false;
     const pollProjectId = activeProject?.project_id ?? null;
 
-    const timer = setInterval(async () => {
-      if (cancelled) return;
+    const pollOnce = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const st = await api.getStatus();
         if (cancelled) return;
         setStatus(st);
-        if (pollProjectId) {
-          await refreshProject(pollProjectId);
-        }
+        const detail = pollProjectId ? await refreshProject(pollProjectId) : null;
         if (cancelled) return;
         const curSlide = activeSlideRef.current;
-        // Only overwrite activeSlide when it is actively queued/running (never clobber user edits on a done slide)
-        if (
-          pollProjectId &&
-          curSlide &&
-          (curSlide.status === 'queued' || curSlide.status === 'running')
-        ) {
-          const watchedId = curSlide.slide_id;
-          const updated = await api.getSlide(pollProjectId, watchedId);
-          if (cancelled || activeSlideRef.current?.slide_id !== watchedId) return;
-          activeSlideRef.current = updated;
-          setActiveSlide(updated);
-          if (updated.status === 'done') {
-            notify(
-              `Segmented ${updated.eggs.length} objects in ${updated.runtime_sec}s`
-            );
+        if (pollProjectId && curSlide) {
+          const summaryStatus = detail?.slides.find(
+            (s) => s.slide_id === curSlide.slide_id
+          )?.status;
+          const isTransient =
+            curSlide.status === 'queued' || curSlide.status === 'running';
+          const statusChanged =
+            summaryStatus !== undefined && summaryStatus !== curSlide.status;
+          if (isTransient || statusChanged) {
+            const watchedId = curSlide.slide_id;
+            const prevStatus = curSlide.status;
+            const updated = await api.getSlide(pollProjectId, watchedId);
+            if (cancelled || activeSlideRef.current?.slide_id !== watchedId) return;
+            activeSlideRef.current = updated;
+            setActiveSlide(updated);
+            if (updated.status === 'done' && prevStatus !== 'done') {
+              notify(
+                `Segmented ${updated.eggs.length} objects in ${updated.runtime_sec}s`
+              );
+            } else if (updated.status === 'error' && prevStatus !== 'error') {
+              notify(
+                `Segmentation failed: ${updated.error_message || 'Unknown error'}`
+              );
+            }
           }
         }
       } catch {
         // ignore transient polling errors
+      } finally {
+        inFlight = false;
       }
-    }, 2000);
+    };
+
+    void pollOnce();
+    const timer = setInterval(pollOnce, 2000);
 
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [
-    activeProject?.project_id,
-    activeProject?.slides,
-    activeSlide?.slide_id,
-    activeSlide?.status,
-    status?.batch_progress?.remaining,
-    refreshProject,
-    notify,
-  ]);
+  }, [hasBusy, activeProject?.project_id, refreshProject, notify]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -435,7 +441,7 @@ export default function App() {
           // ignore secondary refresh errors
         }
         if (firstCreated && (!activeSlideRef.current || validFiles.length === 1)) {
-          selectActiveSlide(firstCreated);
+          await loadSlide(targetProjectId, firstCreated.slide_id);
         }
         if (!hadError) {
           notify(
@@ -468,7 +474,7 @@ export default function App() {
         prev.map((p) => (p.project_id === res.project.project_id ? res.project : p))
       );
       if (res.first_slide && !activeSlideRef.current) {
-        selectActiveSlide(res.first_slide);
+        await loadSlide(res.project.project_id, res.first_slide.slide_id);
       }
       const st = await api.getStatus();
       setStatus(st);
@@ -1296,6 +1302,7 @@ export default function App() {
           onUndo={handleUndo}
           onRedo={handleRedo}
           shortcutsDisabled={anyModalOpen}
+          onRetrySegment={() => activeSlide && handleRunSegment(activeSlide.settings)}
         />
 
         {/* Right Inspector */}

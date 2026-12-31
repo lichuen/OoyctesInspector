@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import logging
 import os
 import threading
 from pathlib import Path
@@ -68,6 +69,7 @@ _allowed_origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -203,6 +205,7 @@ def _worker_loop() -> None:
             with _queue_cond:
                 _batch_completed += 1
         except Exception as exc:
+            logging.exception("Segmentation failed for project=%s slide=%s", project_id, slide_id)
             try:
                 slide = storage.load_slide(project_id, slide_id)
                 slide.status = "error"
@@ -257,18 +260,28 @@ def _enqueue_slide(project_id: str, slide_id: str, settings: SegmentationSetting
     global _batch_total
     key = (project_id, slide_id)
     with _queue_cond:
+        already_busy = _active_job == key or key in _queued_keys
+    if already_busy:
+        return storage.load_slide(project_id, slide_id)
+
+    slide = storage.load_slide(project_id, slide_id)
+    slide.status = "queued"
+    slide.error_message = None
+    slide.settings = settings
+    storage.save_slide(project_id, slide)
+
+    with _queue_cond:
         if _active_job == key or key in _queued_keys:
-            return storage.load_slide(project_id, slide_id)
-        slide = storage.load_slide(project_id, slide_id)
-        slide.status = "queued"
-        slide.error_message = None
-        slide.settings = settings
-        storage.save_slide(project_id, slide)
-        _queued_keys.add(key)
-        _pending_queue.append((project_id, slide_id, settings.model_copy()))
-        _batch_total += 1
-        _queue_cond.notify()
-        return slide
+            busy_after_save = True
+        else:
+            busy_after_save = False
+            _queued_keys.add(key)
+            _pending_queue.append((project_id, slide_id, settings.model_copy()))
+            _batch_total += 1
+            _queue_cond.notify()
+    if busy_after_save:
+        return storage.load_slide(project_id, slide_id)
+    return slide
 
 
 @app.get("/api/status")

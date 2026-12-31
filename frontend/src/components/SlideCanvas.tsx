@@ -1,14 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Circle,
   Crosshair,
   Eye,
   EyeOff,
+  Loader2,
   Maximize2,
   Merge,
   MousePointer2,
   Pentagon,
   Redo2,
+  RefreshCw,
   Ruler,
   Scissors,
   Trash2,
@@ -46,6 +49,7 @@ interface SlideCanvasProps {
   onUndo: () => void;
   onRedo: () => void;
   shortcutsDisabled?: boolean;
+  onRetrySegment?: () => void;
 }
 
 const PALETTE = [
@@ -110,12 +114,15 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   onUndo,
   onRedo,
   shortcutsDisabled = false,
+  onRetrySegment,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgError, setImgError] = useState(false);
+  const [imgReloadSeq, setImgReloadSeq] = useState(0);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
   const [hoveredEggId, setHoveredEggId] = useState<number | null>(null);
   const [hoveredHandle, setHoveredHandle] = useState<AxisHandle | null>(null);
@@ -225,25 +232,37 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     if (!imageUrl) {
       imgRef.current = null;
       setImgLoaded(false);
+      setImgError(false);
       return;
     }
     let cancelled = false;
     setImgLoaded(false);
+    setImgError(false);
     const img = new Image();
-    img.crossOrigin = 'anonymous';
     img.onload = () => {
       if (cancelled) return;
       imgRef.current = img;
       setImgLoaded(true);
+      setImgError(false);
       requestAnimationFrame(() => {
         if (!cancelled) fitToView();
       });
     };
-    img.src = imageUrl;
+    img.onerror = () => {
+      if (cancelled) return;
+      imgRef.current = null;
+      setImgLoaded(false);
+      setImgError(true);
+    };
+    const srcUrl =
+      imgReloadSeq > 0
+        ? `${imageUrl}${imageUrl.includes('?') ? '&' : '?'}r=${imgReloadSeq}`
+        : imageUrl;
+    img.src = srcUrl;
     return () => {
       cancelled = true;
     };
-  }, [imageUrl, fitToView]);
+  }, [imageUrl, imgReloadSeq, fitToView]);
 
   const screenToImg = useCallback(
     (clientX: number, clientY: number): [number, number] => {
@@ -1292,6 +1311,144 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             onDoubleClick={handleDoubleClick}
             onContextMenu={(e) => e.preventDefault()}
           />
+        )}
+
+        {/* Slide image loading overlay */}
+        {slide && !imgLoaded && !imgError && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              color: '#cbd5e1',
+              background: 'rgba(15, 20, 25, 0.55)',
+              pointerEvents: 'none',
+              zIndex: 8,
+            }}
+          >
+            <Loader2 size={24} className="spin" />
+            <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>
+              Loading slide image…
+            </span>
+          </div>
+        )}
+
+        {/* Slide image error overlay */}
+        {slide && imgError && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 12,
+              color: '#f8fafc',
+              background: 'rgba(15, 20, 25, 0.82)',
+              zIndex: 9,
+              padding: 24,
+              textAlign: 'center',
+            }}
+          >
+            <AlertCircle size={26} color="#f87171" />
+            <span style={{ fontSize: '0.9375rem', fontWeight: 500 }}>
+              Failed to load slide preview
+            </span>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => setImgReloadSeq((n) => n + 1)}
+            >
+              <RefreshCw size={13} />
+              Retry image
+            </button>
+          </div>
+        )}
+
+        {/* Top status pill for queued / running / error */}
+        {slide && (slide.status === 'queued' || slide.status === 'running') && (
+          <div
+            style={{
+              position: 'absolute',
+              top: 12,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 10,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '6px 14px',
+              borderRadius: 999,
+              background: 'rgba(15, 23, 42, 0.92)',
+              border: '1px solid rgba(56, 189, 248, 0.4)',
+              color: '#f8fafc',
+              fontSize: '0.8125rem',
+              fontWeight: 500,
+              boxShadow: '0 6px 20px rgba(0, 0, 0, 0.35)',
+              whiteSpace: 'nowrap',
+              pointerEvents: 'none',
+            }}
+          >
+            <span className={`status-dot ${slide.status}`} />
+            <Loader2 size={14} className="spin" color="#38bdf8" />
+            <span>
+              {slide.status === 'running'
+                ? 'Running Cellpose-SAM segmentation…'
+                : 'Queued for Cellpose-SAM…'}
+            </span>
+          </div>
+        )}
+
+        {slide && slide.status === 'error' && (
+          <div
+            style={{
+              position: 'absolute',
+              top: 12,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 10,
+              maxWidth: 'calc(100% - 24px)',
+              display: 'inline-flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 10,
+              padding: '7px 14px',
+              borderRadius: 8,
+              background: 'rgba(127, 29, 29, 0.94)',
+              border: '1px solid rgba(248, 113, 113, 0.55)',
+              color: '#fef2f2',
+              fontSize: '0.8125rem',
+              fontWeight: 500,
+              boxShadow: '0 6px 20px rgba(0, 0, 0, 0.4)',
+            }}
+          >
+            <AlertCircle size={15} color="#fca5a5" style={{ flexShrink: 0 }} />
+            <span>
+              Segmentation failed: {slide.error_message || 'Unknown error'}
+            </span>
+            {onRetrySegment && (
+              <button
+                className="btn btn-sm"
+                style={{
+                  height: 24,
+                  padding: '0 8px',
+                  background: '#ffffff',
+                  color: '#991b1b',
+                  borderColor: '#fecaca',
+                  fontWeight: 600,
+                }}
+                onClick={onRetrySegment}
+              >
+                <RefreshCw size={12} />
+                Retry
+              </button>
+            )}
+          </div>
         )}
 
         {/* Live axis drag readout */}

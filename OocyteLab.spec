@@ -1,4 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+import torchvision
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas = [
@@ -24,13 +26,30 @@ hiddenimports = [
     "fastremap",
     "fill_voids",
     "roifile",
+    "numpy._core._simd",
+    "numpy.linalg.lapack_lite",
+    "PIL._imagingmath",
+    "PIL._imagingmorph",
 ]
 
-for pkg in ("webview", "clr_loader", "pythonnet", "cellpose", "segment_anything", "imagecodecs"):
+for pkg in ("webview", "clr_loader", "pythonnet", "torchvision", "cellpose", "segment_anything", "imagecodecs"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b
     hiddenimports += h
+
+# Explicitly bundle torchvision's stable-ABI .pyd and .dll binaries next to torchvision/extension.py
+_tv_dir = Path(torchvision.__file__).resolve().parent
+_seen_binaries = {
+    (str(Path(src).resolve()).lower(), dest.replace("\\", "/").strip("/"))
+    for src, dest in binaries
+}
+for _pattern in ("*.pyd", "*.dll"):
+    for _bin_file in sorted(_tv_dir.glob(_pattern)):
+        _key = (str(_bin_file.resolve()).lower(), "torchvision")
+        if _key not in _seen_binaries:
+            binaries.append((str(_bin_file), "torchvision"))
+            _seen_binaries.add(_key)
 
 for pkg in ("sklearn", "skimage", "scipy", "uvicorn"):
     hiddenimports += collect_submodules(pkg)

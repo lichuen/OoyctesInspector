@@ -150,6 +150,12 @@ def main() -> int:
                 assert r.status == 200 and "OocyteLab" in html, "Frontend HTML check failed"
             with opener.open(f"{base_url}/api/status", timeout=5.0) as r:
                 assert r.status == 200
+            import torch
+            import torchvision
+            boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 11.0, 11.0]], dtype=torch.float32)
+            scores = torch.tensor([0.9, 0.8], dtype=torch.float32)
+            keep = torchvision.ops.nms(boxes, scores, 0.5)
+            assert keep.numel() >= 1, "torchvision::nms check failed"
             logging.info("SMOKE_TEST_OK url=%s data_dir=%s", base_url, get_user_data_root())
             print(f"SMOKE_TEST_OK url={base_url} data_dir={get_user_data_root()}", flush=True)
             _graceful_shutdown()
