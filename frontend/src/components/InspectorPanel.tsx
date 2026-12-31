@@ -137,17 +137,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [scaleInput, setScaleInput] = useState('0.415');
   const [applyAll, setApplyAll] = useState(false);
 
-  // Segmentation settings state
+  // Segmentation settings state (string drafts allow 0 and negative values cleanly)
   const [maxDim, setMaxDim] = useState(512);
-  const [flowThresh, setFlowThresh] = useState(0.4);
-  const [cellprobThresh, setCellprobThresh] = useState(0.0);
+  const [flowThreshStr, setFlowThreshStr] = useState('0.4');
+  const [cellprobThreshStr, setCellprobThreshStr] = useState('0');
 
-  // Filter state
+  // Filter state (string drafts allow clearing/editing freely)
   const [excludeBorder, setExcludeBorder] = useState(true);
   const [requireNucleus, setRequireNucleus] = useState(true);
-  const [minDiam, setMinDiam] = useState(30);
-  const [maxDiam, setMaxDiam] = useState(1000);
-  const [minCirc, setMinCirc] = useState(0.0);
+  const [minDiamStr, setMinDiamStr] = useState('30');
+  const [maxDiamStr, setMaxDiamStr] = useState('1000');
+  const [minCircStr, setMinCircStr] = useState('0');
+
+  // Selected egg note local draft (commit on blur/Enter to avoid per-keystroke API + Undo spam)
+  const [eggNoteDraft, setEggNoteDraft] = useState('');
 
   // Metadata & Assessment local drafts
   const [metaDraft, setMetaDraft] = useState<SlideMetadata>({
@@ -166,31 +169,92 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     notes: '',
   });
 
-  // Sync when slide changes
+  // 1. Sync scale fields independently
   useEffect(() => {
     if (!slide) return;
     setPresetName(slide.magnification_preset);
     setScaleInput(String(slide.scale_um_per_px));
+  }, [slide?.slide_id, slide?.scale_um_per_px, slide?.magnification_preset]);
+
+  // 2. Sync segmentation & filter settings independently (reverts cleanly on Undo/Redo)
+  useEffect(() => {
+    if (!slide) return;
     setMaxDim(slide.settings.max_dim);
-    setFlowThresh(slide.settings.flow_threshold);
-    setCellprobThresh(slide.settings.cellprob_threshold);
+    setFlowThreshStr(String(slide.settings.flow_threshold));
+    setCellprobThreshStr(String(slide.settings.cellprob_threshold));
     setExcludeBorder(slide.settings.exclude_border);
     setRequireNucleus(slide.settings.require_nucleus ?? true);
-    setMinDiam(slide.settings.min_diameter_um);
-    setMaxDiam(slide.settings.max_diameter_um);
-    setMinCirc(slide.settings.min_circularity);
-    setMetaDraft(slide.metadata);
-    setAssessDraft(slide.assessment);
+    setMinDiamStr(String(slide.settings.min_diameter_um));
+    setMaxDiamStr(String(slide.settings.max_diameter_um));
+    setMinCircStr(String(slide.settings.min_circularity));
   }, [
     slide?.slide_id,
-    slide?.scale_um_per_px,
-    slide?.magnification_preset,
+    slide?.settings.max_dim,
+    slide?.settings.flow_threshold,
+    slide?.settings.cellprob_threshold,
+    slide?.settings.exclude_border,
+    slide?.settings.require_nucleus,
+    slide?.settings.min_diameter_um,
+    slide?.settings.max_diameter_um,
+    slide?.settings.min_circularity,
+  ]);
+
+  // 3. Sync metadata independently
+  useEffect(() => {
+    if (!slide) return;
+    setMetaDraft(slide.metadata);
+  }, [
+    slide?.slide_id,
     slide?.metadata.sampling_date,
     slide?.metadata.location,
     slide?.metadata.colony_code,
     slide?.metadata.slide_code,
     slide?.metadata.egg_code,
   ]);
+
+  // 4. Sync assessment independently (reverts cleanly on Undo/Redo)
+  useEffect(() => {
+    if (!slide) return;
+    setAssessDraft(slide.assessment);
+  }, [
+    slide?.slide_id,
+    slide?.assessment.oogenesis_status,
+    slide?.assessment.atresia_level,
+    slide?.assessment.spermary_stage,
+    slide?.assessment.spermary_status,
+    slide?.assessment.slide_quality,
+    slide?.assessment.notes,
+  ]);
+
+  // 5. Sync selected egg note draft
+  const selectedEggObj = slide?.eggs.find((e) => e.id === selectedEggId);
+  useEffect(() => {
+    setEggNoteDraft(selectedEggObj?.note ?? '');
+  }, [slide?.slide_id, selectedEggObj?.id, selectedEggObj?.note]);
+
+  const parseFinite = (raw: string, fallback: number, minVal?: number, maxVal?: number): number => {
+    const parsed = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(parsed)) return fallback;
+    let v = parsed;
+    if (minVal !== undefined) v = Math.max(minVal, v);
+    if (maxVal !== undefined) v = Math.min(maxVal, v);
+    return v;
+  };
+
+  const isMetaDirty = (draft: SlideMetadata, saved: SlideMetadata) =>
+    draft.sampling_date !== saved.sampling_date ||
+    draft.location !== saved.location ||
+    draft.colony_code !== saved.colony_code ||
+    draft.slide_code !== saved.slide_code ||
+    draft.egg_code !== saved.egg_code;
+
+  const isAssessDirty = (draft: OogenesisAssessment, saved: OogenesisAssessment) =>
+    draft.oogenesis_status !== saved.oogenesis_status ||
+    draft.atresia_level !== saved.atresia_level ||
+    draft.spermary_stage !== saved.spermary_stage ||
+    draft.spermary_status !== saved.spermary_status ||
+    draft.slide_quality !== saved.slide_quality ||
+    draft.notes !== saved.notes;
 
   useEffect(() => {
     if (selectedEggId !== null && tab === 'setup') {
@@ -539,8 +603,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     step="0.05"
                     min="0"
                     max="3"
-                    value={flowThresh}
-                    onChange={(e) => setFlowThresh(parseFloat(e.target.value) || 0.4)}
+                    value={flowThreshStr}
+                    onChange={(e) => setFlowThreshStr(e.target.value)}
                   />
                 </div>
                 <div className="field">
@@ -551,8 +615,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     step="0.5"
                     min="-6"
                     max="6"
-                    value={cellprobThresh}
-                    onChange={(e) => setCellprobThresh(parseFloat(e.target.value) || 0)}
+                    value={cellprobThreshStr}
+                    onChange={(e) => setCellprobThreshStr(e.target.value)}
                   />
                 </div>
               </div>
@@ -560,19 +624,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 className="btn btn-primary"
                 disabled={isBusy}
-                onClick={() =>
+                onClick={() => {
+                  const flowVal = parseFinite(flowThreshStr, 0.4, 0, 3);
+                  const cpVal = parseFinite(cellprobThreshStr, 0.0, -6, 6);
+                  const minD = parseFinite(minDiamStr, 30, 0);
+                  const maxD = parseFinite(maxDiamStr, 1000, 0);
+                  const minC = parseFinite(minCircStr, 0, 0, 1);
+                  setFlowThreshStr(String(flowVal));
+                  setCellprobThreshStr(String(cpVal));
                   onRunSegment({
                     max_dim: maxDim,
                     diameter: null,
-                    flow_threshold: flowThresh,
-                    cellprob_threshold: cellprobThresh,
-                    min_diameter_um: minDiam,
-                    max_diameter_um: maxDiam,
+                    flow_threshold: flowVal,
+                    cellprob_threshold: cpVal,
+                    min_diameter_um: minD,
+                    max_diameter_um: maxD,
                     exclude_border: excludeBorder,
                     require_nucleus: requireNucleus,
-                    min_circularity: minCirc,
-                  })
-                }
+                    min_circularity: minC,
+                  });
+                }}
               >
                 {isBusy ? (
                   <>
@@ -643,8 +714,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     type="number"
                     min="0"
                     step="5"
-                    value={minDiam}
-                    onChange={(e) => setMinDiam(parseFloat(e.target.value) || 0)}
+                    value={minDiamStr}
+                    onChange={(e) => setMinDiamStr(e.target.value)}
                   />
                 </div>
                 <div className="field">
@@ -654,8 +725,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     type="number"
                     min="0"
                     step="10"
-                    value={maxDiam}
-                    onChange={(e) => setMaxDiam(parseFloat(e.target.value) || 1000)}
+                    value={maxDiamStr}
+                    onChange={(e) => setMaxDiamStr(e.target.value)}
                   />
                 </div>
               </div>
@@ -668,22 +739,28 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   min="0"
                   max="1"
                   step="0.05"
-                  value={minCirc}
-                  onChange={(e) => setMinCirc(parseFloat(e.target.value) || 0)}
+                  value={minCircStr}
+                  onChange={(e) => setMinCircStr(e.target.value)}
                 />
               </div>
 
               <button
                 className="btn"
-                onClick={() =>
+                onClick={() => {
+                  const minD = parseFinite(minDiamStr, 0, 0);
+                  const maxD = parseFinite(maxDiamStr, 1000, 0);
+                  const minC = parseFinite(minCircStr, 0, 0, 1);
+                  setMinDiamStr(String(minD));
+                  setMaxDiamStr(String(maxD));
+                  setMinCircStr(String(minC));
                   onApplyFilters({
-                    min_diameter_um: minDiam,
-                    max_diameter_um: maxDiam,
+                    min_diameter_um: minD,
+                    max_diameter_um: maxD,
                     exclude_border: excludeBorder,
                     require_nucleus: requireNucleus,
-                    min_circularity: minCirc,
-                  })
-                }
+                    min_circularity: minC,
+                  });
+                }}
               >
                 Apply filters
               </button>
@@ -915,10 +992,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <input
                     className="input"
                     placeholder="Optional per-egg observation"
-                    value={selectedEgg.note}
-                    onChange={(e) =>
-                      onUpdateEgg(selectedEgg.id, { note: e.target.value })
-                    }
+                    value={eggNoteDraft}
+                    onChange={(e) => setEggNoteDraft(e.target.value)}
+                    onBlur={() => {
+                      if (eggNoteDraft !== selectedEgg.note) {
+                        onUpdateEgg(selectedEgg.id, { note: eggNoteDraft });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                   />
                 </div>
               </div>
@@ -1016,7 +1101,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       setMetaDraft((m) => ({ ...m, sampling_date: e.target.value }))
                     }
-                    onBlur={() => onSaveMetadata(metaDraft)}
+                    onBlur={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   />
                 </div>
                 <div className="field">
@@ -1028,7 +1115,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       setMetaDraft((m) => ({ ...m, location: e.target.value }))
                     }
-                    onBlur={() => onSaveMetadata(metaDraft)}
+                    onBlur={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   />
                 </div>
               </div>
@@ -1043,7 +1132,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       setMetaDraft((m) => ({ ...m, colony_code: e.target.value }))
                     }
-                    onBlur={() => onSaveMetadata(metaDraft)}
+                    onBlur={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   />
                 </div>
                 <div className="field">
@@ -1055,7 +1146,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       setMetaDraft((m) => ({ ...m, slide_code: e.target.value }))
                     }
-                    onBlur={() => onSaveMetadata(metaDraft)}
+                    onBlur={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   />
                 </div>
               </div>
@@ -1071,11 +1164,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     onChange={(e) =>
                       setMetaDraft((m) => ({ ...m, egg_code: e.target.value }))
                     }
-                    onBlur={() => onSaveMetadata(metaDraft)}
+                    onBlur={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   />
                   <button
                     className="btn"
-                    onClick={() => onSaveMetadata(metaDraft)}
+                    onClick={() => {
+                      if (isMetaDirty(metaDraft, slide.metadata)) onSaveMetadata(metaDraft);
+                    }}
                   >
                     <Check size={14} />
                     Save
@@ -1282,13 +1379,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   onChange={(e) =>
                     setAssessDraft((a) => ({ ...a, notes: e.target.value }))
                   }
-                  onBlur={() => onSaveAssessment(assessDraft)}
+                  onBlur={() => {
+                    if (isAssessDirty(assessDraft, slide.assessment)) onSaveAssessment(assessDraft);
+                  }}
                 />
               </div>
 
               <button
                 className="btn btn-primary"
-                onClick={() => onSaveAssessment(assessDraft)}
+                onClick={() => {
+                  if (isAssessDirty(assessDraft, slide.assessment)) onSaveAssessment(assessDraft);
+                }}
               >
                 <Check size={14} />
                 Save assessment notes

@@ -1,11 +1,11 @@
 [project]
 name = "egg-measurement-app"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "OocytesInspector — H&E coral oocyte auto-segmentation (Cellpose-SAM), Feret GMD morphometry, and hybrid ML nucleus classifier"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "cellpose>=4.2.1.1",
+    "cellpose>=4.3",
     "fastapi>=0.168.1",
     "joblib>=1.6.0",
     "numpy>=2.5.5",
@@ -21,10 +21,3 @@ dependencies = [
     "tifffile>=2026.12.12",
     "uvicorn[standard]>=0.57.0",
 ]
-
-[project.scripts]
-egg-measurement-app = "egg_measurement_app:main"
-
-[build-system]
-requires = ["uv_build>=0.12.23,<0.13.0"]
-build-backend = "uv_build"

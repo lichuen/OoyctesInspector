@@ -12,51 +12,69 @@ import urllib.request
 from pathlib import Path
 
 
+def _resolve_log_dir() -> Path:
+    env_dir = os.environ.get("OOCYTELAB_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "data"
+    return Path(__file__).resolve().parent / "data"
+
+
 def _bootstrap_stdio_and_logging() -> Path:
     """In PyInstaller windowed mode (console=False), sys.stdout and sys.stderr are None.
-    Redirect them to a log file BEFORE importing uvicorn/torch/cellpose so isatty() & print() never crash.
+    Redirect them to a single shared log file handle BEFORE importing uvicorn/torch/cellpose
+    so isatty() & print() never crash and duplicate file handles are avoided.
     """
-    if getattr(sys, "frozen", False):
-        data_root = Path(sys.executable).resolve().parent / "data"
-    else:
-        data_root = Path(__file__).resolve().parent / "data"
+    data_root = _resolve_log_dir()
     data_root.mkdir(parents=True, exist_ok=True)
     log_path = data_root / "oocytelab_desktop.log"
 
+    handlers: list[logging.Handler] = []
     if sys.stdout is None or sys.stderr is None:
         log_fh = open(log_path, "a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
             sys.stdout = log_fh  # type: ignore[assignment]
         if sys.stderr is None:
             sys.stderr = log_fh  # type: ignore[assignment]
+        handlers.append(logging.StreamHandler(log_fh))
+    else:
+        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+        if not getattr(sys, "frozen", False):
+            handlers.append(logging.StreamHandler(sys.stdout))
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(log_path, encoding="utf-8"),
-            *([] if getattr(sys, "frozen", False) else [logging.StreamHandler(sys.stdout)]),
-        ],
+        handlers=handlers,
         force=True,
     )
     return log_path
 
 
-def _find_free_port(preferred: int = 8000) -> int:
+def _bind_free_socket(preferred: int = 8000) -> tuple[socket.socket, int]:
+    """Bind and keep a localhost TCP socket open to prevent port-binding TOCTOU races."""
     for port in (preferred, 8765, 0):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return int(s.getsockname()[1])
-            except OSError:
-                continue
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+            sock.listen(128)
+            bound_port = int(sock.getsockname()[1])
+            return sock, bound_port
+        except OSError:
+            sock.close()
+            continue
     raise RuntimeError("Could not bind a free localhost port")
 
 
-def _wait_for_server(url: str, timeout: float = 45.0) -> bool:
+def _wait_for_server(url: str, server_thread: threading.Thread, timeout: float = 45.0) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if not server_thread.is_alive():
+            logging.error("Backend server thread exited unexpectedly during startup")
+            return False
         try:
             with opener.open(f"{url}/api/status", timeout=2.0) as resp:
                 if resp.status == 200:
@@ -68,16 +86,17 @@ def _wait_for_server(url: str, timeout: float = 45.0) -> bool:
 
 def main() -> int:
     multiprocessing.freeze_support()
-    log_path = _bootstrap_stdio_and_logging()
+    _bootstrap_stdio_and_logging()
     smoke_test = "--smoke-test" in sys.argv
+    sock: socket.socket | None = None
 
     try:
         import uvicorn
-        from backend.main import app
+        from backend.main import app, shutdown_worker
         from backend.paths import get_user_data_root, is_frozen
 
         preferred_port = int(os.environ.get("OOCYTELAB_PORT", os.environ.get("PORT", "8000")))
-        port = _find_free_port(preferred=preferred_port)
+        sock, port = _bind_free_socket(preferred=preferred_port)
         base_url = f"http://127.0.0.1:{port}"
         logging.info(
             "Starting OocyteLab desktop backend on %s (frozen=%s, data=%s)",
@@ -96,14 +115,33 @@ def main() -> int:
         )
         server = uvicorn.Server(config)
 
-        server_thread = threading.Thread(target=server.run, daemon=True)
+        server_thread = threading.Thread(
+            target=lambda: server.run(sockets=[sock]),
+            daemon=True,
+        )
         server_thread.start()
 
-        if not _wait_for_server(base_url, timeout=45.0):
-            logging.error("Backend server did not start within 45s")
+        if not _wait_for_server(base_url, server_thread, timeout=45.0):
+            logging.error("Backend server did not become ready within 45s")
+            server.should_exit = True
             return 1
 
         logging.info("Backend ready at %s", base_url)
+
+        def _graceful_shutdown() -> None:
+            logging.info("Shutting down worker queue and backend server...")
+            try:
+                shutdown_worker(timeout_sec=3.0)
+            except Exception:
+                logging.exception("Worker shutdown error")
+            server.should_exit = True
+            server_thread.join(timeout=4.0)
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            logging.shutdown()
 
         if smoke_test:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -114,8 +152,8 @@ def main() -> int:
                 assert r.status == 200
             logging.info("SMOKE_TEST_OK url=%s data_dir=%s", base_url, get_user_data_root())
             print(f"SMOKE_TEST_OK url={base_url} data_dir={get_user_data_root()}", flush=True)
-            server.should_exit = True
-            os._exit(0)
+            _graceful_shutdown()
+            return 0
 
         import webview
 
@@ -137,12 +175,17 @@ def main() -> int:
             logging.exception("edgechromium failed, falling back to default webview backend")
             webview.start()
         finally:
-            logging.info("Desktop window closed; shutting down backend server")
-            server.should_exit = True
-            os._exit(0)
+            _graceful_shutdown()
+            if server_thread.is_alive():
+                os._exit(0)
         return 0
     except Exception:
         logging.error("Fatal error in OocyteLab desktop app:\n%s", traceback.format_exc())
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
         if smoke_test:
             os._exit(1)
         raise

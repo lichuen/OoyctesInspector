@@ -22,9 +22,13 @@ class CellposeSAMSegmenter:
         self._lock = threading.Lock()
         self._model = None
         self._use_gpu = torch.cuda.is_available()
-        self._use_bf16 = bool(
-            self._use_gpu and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
-        )
+        self._use_bf16 = False
+        if self._use_gpu:
+            try:
+                self._use_bf16 = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            except TypeError:
+                major, _minor = torch.cuda.get_device_capability(0)
+                self._use_bf16 = major >= 8
         self._run_count = 0
 
     @property
@@ -56,21 +60,66 @@ class CellposeSAMSegmenter:
             )
         return self._model
 
+    @staticmethod
+    def _to_uint8_rgb(arr: np.ndarray) -> np.ndarray:
+        """Deterministically convert arbitrary 2D/3D/4D image arrays to contiguous uint8 RGB."""
+        arr = np.asarray(arr)
+        # Drop leading singleton dimensions (e.g. (1, H, W, 3))
+        while arr.ndim > 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        # Multi-page stack (Z, H, W, C) -> take first page
+        while arr.ndim > 3:
+            arr = arr[0]
+        if arr.ndim == 3:
+            c0, c1, c2 = arr.shape
+            if c2 == 3:
+                pass
+            elif c2 == 4:
+                arr = arr[:, :, :3]
+            elif c2 == 2:
+                # Grayscale + alpha
+                arr = np.stack([arr[:, :, 0]] * 3, axis=-1)
+            elif c0 in (3, 4) and c1 > 16 and c2 > 16:
+                # Planar channel-first (3|4, H, W)
+                arr = np.transpose(arr[:3], (1, 2, 0))
+            else:
+                # Multi-page grayscale stack (Z, H, W) -> first page
+                page = arr[0]
+                arr = np.stack([page, page, page], axis=-1)
+        elif arr.ndim == 2:
+            arr = np.stack([arr, arr, arr], axis=-1)
+        else:
+            raise ValueError(f"Unsupported image array shape: {arr.shape}")
+
+        if arr.dtype == np.uint8:
+            pass
+        elif arr.dtype == np.uint16:
+            arr = np.clip(np.rint(arr.astype(np.float32) * (255.0 / 65535.0)), 0, 255).astype(np.uint8)
+        elif np.issubdtype(arr.dtype, np.floating):
+            mx = float(np.nanmax(arr)) if arr.size > 0 else 0.0
+            scaled = arr * 255.0 if mx <= 1.0 else arr
+            arr = np.clip(np.rint(np.nan_to_num(scaled, nan=0.0)), 0, 255).astype(np.uint8)
+        elif np.issubdtype(arr.dtype, np.integer):
+            info = np.iinfo(arr.dtype)
+            if info.max > 255:
+                arr = np.clip(np.rint(arr.astype(np.float32) * (255.0 / float(info.max))), 0, 255).astype(np.uint8)
+            else:
+                arr = np.clip(arr, 0, 255).astype(np.uint8)
+        else:
+            arr = arr.astype(np.uint8)
+        return np.ascontiguousarray(arr)
+
     def load_rgb_image(self, image_path: Path) -> np.ndarray:
         """Load TIFF/PNG/JPG as uint8 RGB numpy array."""
         suffix = image_path.suffix.lower()
         if suffix in (".tif", ".tiff"):
             arr = tifffile.imread(str(image_path))
-            if arr.ndim == 2:
-                arr = np.stack([arr, arr, arr], axis=-1)
-            elif arr.ndim == 3 and arr.shape[2] == 4:
-                arr = arr[:, :, :3]
-            if arr.dtype != np.uint8:
-                arr = cv2.normalize(arr, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
-            return np.ascontiguousarray(arr)
+            return self._to_uint8_rgb(arr)
         else:
             with Image.open(image_path) as im:
-                return np.array(im.convert("RGB"))
+                if im.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I"):
+                    return self._to_uint8_rgb(np.array(im))
+                return np.ascontiguousarray(np.array(im.convert("RGB")))
 
     def segment_image(
         self,

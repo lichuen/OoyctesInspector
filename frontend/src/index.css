@@ -307,14 +307,17 @@ body,
   bottom: 14px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 24px);
   background: rgba(15, 23, 42, 0.92);
   color: #f8fafc;
   border: 1px solid rgba(148, 163, 184, 0.25);
   padding: 8px 14px;
   border-radius: var(--radius);
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
   font-size: var(--text-sm);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   z-index: 10;

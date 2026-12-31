@@ -84,10 +84,29 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const activeSlideRef = useRef<SlideData | null>(null);
+  const slideReqSeqRef = useRef(0);
+  const undoBusyRef = useRef(false);
+
+  useEffect(() => {
+    activeSlideRef.current = activeSlide;
+  }, [activeSlide]);
+
+  const anyModalOpen = showNewProjModal || showImportFolderModal || showPresetsModal;
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
+  }, []);
+
+  const selectActiveSlide = useCallback((next: SlideData | null) => {
+    slideReqSeqRef.current += 1;
+    activeSlideRef.current = next;
+    setActiveSlide(next);
+    setUndoStack([]);
+    setRedoStack([]);
+    setSelectedEggId(null);
+    setDetectedScaleBar(null);
   }, []);
 
   const loadProjects = useCallback(async (selectId?: string) => {
@@ -97,18 +116,18 @@ export default function App() {
       const created = await api.createProject('ASTG Oocyte Measurement');
       setProjects([created]);
       setActiveProject(created);
-      setActiveSlide(null);
+      selectActiveSlide(null);
       return;
     }
     const target =
       (selectId ? list.find((p) => p.project_id === selectId) : null) ??
       list[0];
     setActiveProject(target);
-  }, []);
+  }, [selectActiveSlide]);
 
   const refreshProject = useCallback(async (projectId: string) => {
     const detail = await api.getProject(projectId);
-    setActiveProject(detail);
+    setActiveProject((cur) => (cur?.project_id === projectId || !cur ? detail : cur));
     setProjects((prev) =>
       prev.map((p) => (p.project_id === projectId ? detail : p))
     );
@@ -116,71 +135,145 @@ export default function App() {
   }, []);
 
   const loadSlide = useCallback(async (projectId: string, slideId: string) => {
-    const data = await api.getSlide(projectId, slideId);
-    setActiveSlide(data);
-    setUndoStack([]);
-    setRedoStack([]);
-    setSelectedEggId(null);
-  }, []);
+    const reqSeq = ++slideReqSeqRef.current;
+    try {
+      const data = await api.getSlide(projectId, slideId);
+      if (slideReqSeqRef.current !== reqSeq) return;
+      activeSlideRef.current = data;
+      setActiveSlide(data);
+      setUndoStack([]);
+      setRedoStack([]);
+      setSelectedEggId(null);
+      setDetectedScaleBar(null);
+    } catch (err) {
+      if (slideReqSeqRef.current === reqSeq) {
+        notify(`Failed to load slide: ${(err as Error).message}`);
+      }
+    }
+  }, [notify]);
 
   const commitSlideChange = useCallback((nextSlide: SlideData) => {
-    setActiveSlide((prev) => {
-      if (prev && prev.slide_id === nextSlide.slide_id) {
-        setUndoStack((stack) => [...stack.slice(-39), structuredClone(prev)]);
-        setRedoStack([]);
-      }
-      return nextSlide;
-    });
+    const prev = activeSlideRef.current;
+    if (prev && prev.slide_id === nextSlide.slide_id) {
+      const snap = structuredClone(prev);
+      setUndoStack((stack) => [...stack.slice(-39), snap]);
+      setRedoStack([]);
+    }
+    activeSlideRef.current = nextSlide;
+    setActiveSlide(nextSlide);
+    setSelectedEggId((curId) =>
+      curId !== null && nextSlide.eggs.some((e) => e.id === curId) ? curId : null
+    );
   }, []);
 
   const handleUndo = useCallback(async () => {
-    if (!activeProject || !activeSlide || undoStack.length === 0) return;
+    if (undoBusyRef.current || !activeProject || !activeSlide || undoStack.length === 0) return;
     const prevSnapshot = undoStack[undoStack.length - 1];
+    if (prevSnapshot.slide_id !== activeSlide.slide_id) return;
+
+    undoBusyRef.current = true;
+    const prevUndo = undoStack;
+    const prevRedo = redoStack;
     const currentSnapshot = structuredClone(activeSlide);
+    const targetSlideId = activeSlide.slide_id;
+    const targetProjectId = activeProject.project_id;
+
     setUndoStack((stack) => stack.slice(0, -1));
     setRedoStack((stack) => [...stack.slice(-39), currentSnapshot]);
+    activeSlideRef.current = prevSnapshot;
     setActiveSlide(prevSnapshot);
+    setSelectedEggId((curId) =>
+      curId !== null && prevSnapshot.eggs.some((e) => e.id === curId) ? curId : null
+    );
+
     try {
       const restored = await api.restoreSlide(
-        activeProject.project_id,
-        activeSlide.slide_id,
+        targetProjectId,
+        targetSlideId,
         prevSnapshot
       );
-      setActiveSlide(restored);
-      await refreshProject(activeProject.project_id);
+      if (activeSlideRef.current?.slide_id === targetSlideId) {
+        activeSlideRef.current = restored;
+        setActiveSlide(restored);
+        setSelectedEggId((curId) =>
+          curId !== null && restored.eggs.some((e) => e.id === curId) ? curId : null
+        );
+      }
+      await refreshProject(targetProjectId);
+      api.getMLStatus().then(setMlStatus).catch(() => {});
       notify('Undid last change');
     } catch (err) {
+      // Roll back optimistic state on backend failure
+      setUndoStack(prevUndo);
+      setRedoStack(prevRedo);
+      if (activeSlideRef.current?.slide_id === targetSlideId) {
+        activeSlideRef.current = currentSnapshot;
+        setActiveSlide(currentSnapshot);
+      }
       notify(`Undo failed: ${(err as Error).message}`);
+    } finally {
+      undoBusyRef.current = false;
     }
-  }, [activeProject, activeSlide, undoStack, refreshProject, notify]);
+  }, [activeProject, activeSlide, undoStack, redoStack, refreshProject, notify]);
 
   const handleRedo = useCallback(async () => {
-    if (!activeProject || !activeSlide || redoStack.length === 0) return;
+    if (undoBusyRef.current || !activeProject || !activeSlide || redoStack.length === 0) return;
     const nextSnapshot = redoStack[redoStack.length - 1];
+    if (nextSnapshot.slide_id !== activeSlide.slide_id) return;
+
+    undoBusyRef.current = true;
+    const prevUndo = undoStack;
+    const prevRedo = redoStack;
     const currentSnapshot = structuredClone(activeSlide);
+    const targetSlideId = activeSlide.slide_id;
+    const targetProjectId = activeProject.project_id;
+
     setRedoStack((stack) => stack.slice(0, -1));
     setUndoStack((stack) => [...stack.slice(-39), currentSnapshot]);
+    activeSlideRef.current = nextSnapshot;
     setActiveSlide(nextSnapshot);
+    setSelectedEggId((curId) =>
+      curId !== null && nextSnapshot.eggs.some((e) => e.id === curId) ? curId : null
+    );
+
     try {
       const restored = await api.restoreSlide(
-        activeProject.project_id,
-        activeSlide.slide_id,
+        targetProjectId,
+        targetSlideId,
         nextSnapshot
       );
-      setActiveSlide(restored);
-      await refreshProject(activeProject.project_id);
+      if (activeSlideRef.current?.slide_id === targetSlideId) {
+        activeSlideRef.current = restored;
+        setActiveSlide(restored);
+        setSelectedEggId((curId) =>
+          curId !== null && restored.eggs.some((e) => e.id === curId) ? curId : null
+        );
+      }
+      await refreshProject(targetProjectId);
+      api.getMLStatus().then(setMlStatus).catch(() => {});
       notify('Redid change');
     } catch (err) {
+      setUndoStack(prevUndo);
+      setRedoStack(prevRedo);
+      if (activeSlideRef.current?.slide_id === targetSlideId) {
+        activeSlideRef.current = currentSnapshot;
+        setActiveSlide(currentSnapshot);
+      }
       notify(`Redo failed: ${(err as Error).message}`);
+    } finally {
+      undoBusyRef.current = false;
     }
-  }, [activeProject, activeSlide, redoStack, refreshProject, notify]);
+  }, [activeProject, activeSlide, undoStack, redoStack, refreshProject, notify]);
 
-  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z shortcuts (respecting text inputs)
+  // Global Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z shortcuts (respecting modals & text inputs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (anyModalOpen) return;
+      const el = document.activeElement;
       if (
-        document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement &&
+          !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(el.type))
       ) {
         return;
       }
@@ -199,7 +292,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo]);
+  }, [anyModalOpen, handleUndo, handleRedo]);
 
   useEffect(() => {
     loadProjects().catch((e) => notify(`Failed to connect: ${e.message}`));
@@ -210,20 +303,18 @@ export default function App() {
   useEffect(() => {
     if (!activeProject) return;
     if (activeProject.slides.length === 0) {
-      setActiveSlide(null);
+      selectActiveSlide(null);
       return;
     }
     if (
-      !activeSlide ||
-      !activeProject.slides.some((s) => s.slide_id === activeSlide.slide_id)
+      !activeSlideRef.current ||
+      !activeProject.slides.some((s) => s.slide_id === activeSlideRef.current?.slide_id)
     ) {
-      loadSlide(activeProject.project_id, activeProject.slides[0].slide_id).catch(
-        () => {}
-      );
+      loadSlide(activeProject.project_id, activeProject.slides[0].slide_id);
     }
-  }, [activeProject?.project_id]);
+  }, [activeProject?.project_id, loadSlide, selectActiveSlide]);
 
-  // Poll live status + active slide while batch queue is busy
+  // Poll live status + active slide while batch queue is busy (with cancellation & active-edit protection)
   useEffect(() => {
     const hasBusy =
       activeProject?.slides.some(
@@ -235,20 +326,32 @@ export default function App() {
 
     if (!hasBusy) return;
 
+    let cancelled = false;
+    const pollProjectId = activeProject?.project_id ?? null;
+
     const timer = setInterval(async () => {
+      if (cancelled) return;
       try {
         const st = await api.getStatus();
+        if (cancelled) return;
         setStatus(st);
-        if (activeProject) {
-          await refreshProject(activeProject.project_id);
+        if (pollProjectId) {
+          await refreshProject(pollProjectId);
         }
-        if (activeProject && activeSlide) {
-          const updated = await api.getSlide(
-            activeProject.project_id,
-            activeSlide.slide_id
-          );
+        if (cancelled) return;
+        const curSlide = activeSlideRef.current;
+        // Only overwrite activeSlide when it is actively queued/running (never clobber user edits on a done slide)
+        if (
+          pollProjectId &&
+          curSlide &&
+          (curSlide.status === 'queued' || curSlide.status === 'running')
+        ) {
+          const watchedId = curSlide.slide_id;
+          const updated = await api.getSlide(pollProjectId, watchedId);
+          if (cancelled || activeSlideRef.current?.slide_id !== watchedId) return;
+          activeSlideRef.current = updated;
           setActiveSlide(updated);
-          if (updated.status === 'done' && activeSlide.status !== 'done') {
+          if (updated.status === 'done') {
             notify(
               `Segmented ${updated.eggs.length} objects in ${updated.runtime_sec}s`
             );
@@ -259,8 +362,19 @@ export default function App() {
       }
     }, 2000);
 
-    return () => clearInterval(timer);
-  }, [activeProject, activeSlide, status?.batch_progress?.remaining, refreshProject, notify]);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    activeProject?.project_id,
+    activeProject?.slides,
+    activeSlide?.slide_id,
+    activeSlide?.status,
+    status?.batch_progress?.remaining,
+    refreshProject,
+    notify,
+  ]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -270,7 +384,7 @@ export default function App() {
       setNewProjName('');
       setShowNewProjModal(false);
       await loadProjects(created.project_id);
-      setActiveSlide(null);
+      selectActiveSlide(null);
       notify(`Created project "${created.name}"`);
     } catch (err) {
       notify((err as Error).message);
@@ -279,23 +393,25 @@ export default function App() {
 
   // Chunked batch upload (5 slides/request so 100+ slides never time out on Colab/proxy)
   const handleUploadFiles = async (fileList: FileList | File[] | null) => {
-    if (!fileList || !activeProject) return;
+    if (!fileList || !activeProject || uploadProgress) return;
     const validFiles = Array.from(fileList).filter((f) => IMAGE_EXT_RE.test(f.name));
     if (validFiles.length === 0) {
       notify('No supported image files (.tif, .tiff, .png, .jpg) selected');
       return;
     }
 
+    const targetProjectId = activeProject.project_id;
     setUploadProgress({ done: 0, total: validFiles.length });
     const recDim = status?.recommended_max_dim ?? 512;
     let firstCreated: SlideData | null = null;
     let uploadedCount = 0;
+    let hadError = false;
 
     try {
       for (let i = 0; i < validFiles.length; i += UPLOAD_CHUNK_SIZE) {
         const chunk = validFiles.slice(i, i + UPLOAD_CHUNK_SIZE);
         const created = await api.uploadSlides(
-          activeProject.project_id,
+          targetProjectId,
           chunk,
           autoSegmentOnUpload,
           recDim
@@ -306,26 +422,29 @@ export default function App() {
         uploadedCount += created.length;
         setUploadProgress({ done: uploadedCount, total: validFiles.length });
       }
-
-      await refreshProject(activeProject.project_id);
-      const st = await api.getStatus();
-      setStatus(st);
-      if (firstCreated && !activeSlide) {
-        setActiveSlide(firstCreated);
-        setSelectedEggId(null);
-      } else if (firstCreated && validFiles.length === 1) {
-        setActiveSlide(firstCreated);
-        setSelectedEggId(null);
-      }
-
-      notify(
-        autoSegmentOnUpload
-          ? `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} & queued Cellpose-SAM`
-          : `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} (metadata parsed)`
-      );
     } catch (err) {
+      hadError = true;
       notify(`Batch upload stopped at ${uploadedCount}/${validFiles.length}: ${(err as Error).message}`);
     } finally {
+      if (uploadedCount > 0) {
+        try {
+          await refreshProject(targetProjectId);
+          const st = await api.getStatus();
+          setStatus(st);
+        } catch {
+          // ignore secondary refresh errors
+        }
+        if (firstCreated && (!activeSlideRef.current || validFiles.length === 1)) {
+          selectActiveSlide(firstCreated);
+        }
+        if (!hadError) {
+          notify(
+            autoSegmentOnUpload
+              ? `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} & queued Cellpose-SAM`
+              : `Uploaded ${uploadedCount} slide${uploadedCount > 1 ? 's' : ''} (metadata parsed)`
+          );
+        }
+      }
       setUploadProgress(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (folderInputRef.current) folderInputRef.current.value = '';
@@ -348,8 +467,8 @@ export default function App() {
       setProjects((prev) =>
         prev.map((p) => (p.project_id === res.project.project_id ? res.project : p))
       );
-      if (res.first_slide && !activeSlide) {
-        setActiveSlide(res.first_slide);
+      if (res.first_slide && !activeSlideRef.current) {
+        selectActiveSlide(res.first_slide);
       }
       const st = await api.getStatus();
       setStatus(st);
@@ -381,14 +500,19 @@ export default function App() {
   const handleDeleteSlide = async (e: React.MouseEvent, slideId: string) => {
     e.stopPropagation();
     if (!activeProject) return;
-    await api.deleteSlide(activeProject.project_id, slideId);
-    const updated = await refreshProject(activeProject.project_id);
-    if (activeSlide?.slide_id === slideId) {
-      if (updated.slides.length > 0) {
-        await loadSlide(activeProject.project_id, updated.slides[0].slide_id);
-      } else {
-        setActiveSlide(null);
+    try {
+      await api.deleteSlide(activeProject.project_id, slideId);
+      const updated = await refreshProject(activeProject.project_id);
+      api.getMLStatus().then(setMlStatus).catch(() => {});
+      if (activeSlideRef.current?.slide_id === slideId) {
+        if (updated.slides.length > 0) {
+          await loadSlide(activeProject.project_id, updated.slides[0].slide_id);
+        } else {
+          selectActiveSlide(null);
+        }
       }
+    } catch (err) {
+      notify(`Delete slide failed: ${(err as Error).message}`);
     }
   };
 
@@ -403,6 +527,7 @@ export default function App() {
       );
       setUndoStack((stack) => [...stack.slice(-39), preRunSnapshot]);
       setRedoStack([]);
+      activeSlideRef.current = updated;
       setActiveSlide(updated);
       await refreshProject(activeProject.project_id);
       const st = await api.getStatus();
@@ -427,6 +552,7 @@ export default function App() {
       setActiveProject(detail);
       if (activeSlide) {
         const s = await api.getSlide(activeProject.project_id, activeSlide.slide_id);
+        activeSlideRef.current = s;
         setActiveSlide(s);
       }
       const st = await api.getStatus();
@@ -499,8 +625,13 @@ export default function App() {
     try {
       const updated = await api.updatePresets(activeProject.project_id, valid);
       setActiveProject(updated);
+      // Presets are global, so propagate saved presets across all cached projects too
       setProjects((prev) =>
-        prev.map((p) => (p.project_id === updated.project_id ? updated : p))
+        prev.map((p) =>
+          p.project_id === updated.project_id
+            ? updated
+            : { ...p, presets: updated.presets }
+        )
       );
       setShowPresetsModal(false);
       notify(`Saved ${valid.length} objective stage-micrometer presets`);
@@ -513,12 +644,12 @@ export default function App() {
 
   const handleAutoDetectScaleBar = async () => {
     if (!activeProject || !activeSlide) return;
+    const targetSlideId = activeSlide.slide_id;
+    const targetProjectId = activeProject.project_id;
     setDetectingScaleBar(true);
     try {
-      const res = await api.detectScaleBar(
-        activeProject.project_id,
-        activeSlide.slide_id
-      );
+      const res = await api.detectScaleBar(targetProjectId, targetSlideId);
+      if (activeSlideRef.current?.slide_id !== targetSlideId) return;
       if (!res.found || !res.line) {
         notify('No printed horizontal scale bar found — use Draw bar or Objective Presets');
         return;
@@ -535,7 +666,9 @@ export default function App() {
         `Detected scale bar (${res.pixel_length?.toFixed(2)} px) — verify µm value and click Apply`
       );
     } catch (err) {
-      notify(`Auto-detect failed: ${(err as Error).message}`);
+      if (activeSlideRef.current?.slide_id === targetSlideId) {
+        notify(`Auto-detect failed: ${(err as Error).message}`);
+      }
     } finally {
       setDetectingScaleBar(false);
     }
@@ -612,14 +745,18 @@ export default function App() {
     patch: { included?: boolean; tag?: string; oogenesis_stage?: string; note?: string }
   ) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.updateEgg(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      eggId,
-      patch
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
+    try {
+      const updated = await api.updateEgg(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        eggId,
+        patch
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+    } catch (err) {
+      notify(`Update egg failed: ${(err as Error).message}`);
+    }
   };
 
   const handleUpdateEggAxes = async (
@@ -645,25 +782,34 @@ export default function App() {
 
   const handleResetEggAxes = async (eggId: number) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.resetEggAxes(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      eggId
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
-    notify(`Reset egg #${eggId} to auto Feret axes`);
+    try {
+      const updated = await api.resetEggAxes(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        eggId
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+      notify(`Reset egg #${eggId} to auto Feret axes`);
+    } catch (err) {
+      notify(`Reset axes failed: ${(err as Error).message}`);
+    }
   };
 
   const handleDeleteEgg = async (eggId: number) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.deleteEgg(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      eggId
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
+    try {
+      const updated = await api.deleteEgg(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        eggId
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+      api.getMLStatus().then(setMlStatus).catch(() => {});
+    } catch (err) {
+      notify(`Delete egg failed: ${(err as Error).message}`);
+    }
   };
 
   const handleApplyFilters = async (filters: {
@@ -674,14 +820,18 @@ export default function App() {
     min_circularity: number;
   }) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.applyFilters(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      filters
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
-    notify('Filters applied');
+    try {
+      const updated = await api.applyFilters(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        filters
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+      notify('Filters applied');
+    } catch (err) {
+      notify(`Apply filters failed: ${(err as Error).message}`);
+    }
   };
 
   const handleLabelEgg = async (eggId: number, label: MLClass) => {
@@ -746,42 +896,58 @@ export default function App() {
     if (!window.confirm('Clear all saved ML training labels and reset the classifier?')) {
       return;
     }
-    const st = await api.resetML();
-    setMlStatus(st);
-    notify('ML model reset');
+    try {
+      const st = await api.resetML();
+      setMlStatus(st);
+      notify('ML model reset');
+    } catch (err) {
+      notify(`Reset ML failed: ${(err as Error).message}`);
+    }
   };
 
   const handleSaveMetadata = async (metadata: SlideMetadata) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.updateMetadata(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      metadata
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
+    try {
+      const updated = await api.updateMetadata(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        metadata
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+    } catch (err) {
+      notify(`Save metadata failed: ${(err as Error).message}`);
+    }
   };
 
   const handleReparseMetadata = async () => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.reparseMetadata(
-      activeProject.project_id,
-      activeSlide.slide_id
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
-    notify('Re-parsed metadata from filename');
+    try {
+      const updated = await api.reparseMetadata(
+        activeProject.project_id,
+        activeSlide.slide_id
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+      notify('Re-parsed metadata from filename');
+    } catch (err) {
+      notify(`Re-parse metadata failed: ${(err as Error).message}`);
+    }
   };
 
   const handleSaveAssessment = async (assessment: OogenesisAssessment) => {
     if (!activeProject || !activeSlide) return;
-    const updated = await api.updateAssessment(
-      activeProject.project_id,
-      activeSlide.slide_id,
-      assessment
-    );
-    commitSlideChange(updated);
-    await refreshProject(activeProject.project_id);
+    try {
+      const updated = await api.updateAssessment(
+        activeProject.project_id,
+        activeSlide.slide_id,
+        assessment
+      );
+      commitSlideChange(updated);
+      await refreshProject(activeProject.project_id);
+    } catch (err) {
+      notify(`Save assessment failed: ${(err as Error).message}`);
+    }
   };
 
   const pendingCount =
@@ -807,7 +973,10 @@ export default function App() {
             value={activeProject?.project_id ?? ''}
             onChange={(e) => {
               const p = projects.find((item) => item.project_id === e.target.value);
-              if (p) setActiveProject(p);
+              if (p) {
+                setActiveProject(p);
+                refreshProject(p.project_id).catch(() => {});
+              }
             }}
           >
             {projects.map((p) => (
@@ -928,12 +1097,16 @@ export default function App() {
           className="sidebar-left"
           onDragOver={(e) => {
             e.preventDefault();
-            setIsDragOver(true);
+            if (!uploadProgress) setIsDragOver(true);
           }}
-          onDragLeave={() => setIsDragOver(false)}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+            setIsDragOver(false);
+          }}
           onDrop={(e) => {
             e.preventDefault();
             setIsDragOver(false);
+            if (uploadProgress) return;
             handleUploadFiles(e.dataTransfer.files);
           }}
           style={
@@ -1122,6 +1295,7 @@ export default function App() {
           redoCount={redoStack.length}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          shortcutsDisabled={anyModalOpen}
         />
 
         {/* Right Inspector */}

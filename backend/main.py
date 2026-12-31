@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-import queue
+import asyncio
+from collections import deque
+import os
 import threading
 from pathlib import Path
 from typing import Optional
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from urllib.parse import quote
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -44,24 +47,54 @@ from backend.models import (
 )
 from backend.segmenter import segmenter
 
+MAX_UPLOAD_FILE_BYTES = 250 * 1024 * 1024  # 250 MB per image
+MAX_IMPORT_FOLDER_FILES = 500
+
 app = FastAPI(title="OocyteLab — H&E Egg Segmentation & Morphometry API")
+
+_extra_origins = [
+    o.strip()
+    for o in os.environ.get("OOCYTELAB_CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
+_allowed_origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    *_extra_origins,
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allowed_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-_job_queue: queue.Queue[tuple[str, str, SegmentationSettings]] = queue.Queue()
+
+@app.exception_handler(FileNotFoundError)
+async def _handle_not_found(_request: Request, exc: FileNotFoundError):
+    return JSONResponse(status_code=404, content={"detail": str(exc) or "Resource not found"})
+
+
+@app.exception_handler(ValueError)
+async def _handle_value_error(_request: Request, exc: ValueError):
+    return JSONResponse(status_code=400, content={"detail": str(exc) or "Invalid request"})
+
+
+# ---------------- Atomic Worker Queue ----------------
+
+_queue_cond = threading.Condition()
+_pending_queue: deque[tuple[str, str, SegmentationSettings]] = deque()
+_queued_keys: set[tuple[str, str]] = set()
 _active_job: Optional[tuple[str, str]] = None
 _active_filename: Optional[str] = None
 _batch_total: int = 0
 _batch_completed: int = 0
 _batch_runtimes: list[float] = []
-_cancelled_slides: set[tuple[str, str]] = set()
-_queue_lock = threading.Lock()
+_worker_stop = False
 
 
 class LabelEggRequest(BaseModel):
@@ -81,31 +114,60 @@ class ImportFolderRequest(BaseModel):
     settings: Optional[SegmentationSettings] = None
 
 
+def _is_slide_busy(project_id: str, slide_id: str) -> bool:
+    key = (project_id, slide_id)
+    with _queue_cond:
+        return _active_job == key or key in _queued_keys
+
+
+def _apply_human_label_to_egg(target: EggObject, label: MLClass) -> None:
+    target.human_label = label
+    target.is_uncertain = False
+    target.has_nucleus = label == "oocyte_nucleus"
+    if label == "oocyte_nucleus":
+        target.included = True
+        target.excluded_reason = "manual_include"
+        target.tag = "oocyte"
+    elif label == "oocyte_no_nucleus":
+        target.included = False
+        target.excluded_reason = "manual"
+        target.tag = "non-equatorial"
+    else:
+        target.included = False
+        target.excluded_reason = "manual"
+        target.tag = "spermary"
+
+
+def _content_disposition(base_name: str, suffix: str) -> str:
+    ascii_base = "".join(c if (c.isascii() and (c.isalnum() or c in "-_")) else "_" for c in base_name).strip("_")
+    if not ascii_base:
+        ascii_base = "export"
+    full_utf8 = f"{base_name}{suffix}".replace('"', "").replace("\r", "").replace("\n", "")
+    return f'attachment; filename="{ascii_base}{suffix}"; filename*=UTF-8\'\'{quote(full_utf8)}'
+
+
 def _worker_loop() -> None:
     global _active_job, _active_filename, _batch_completed, _batch_total
     while True:
-        project_id, slide_id, settings = _job_queue.get()
-        try:
-            with _queue_lock:
-                if (project_id, slide_id) in _cancelled_slides:
-                    _cancelled_slides.discard((project_id, slide_id))
-                    try:
-                        s_cancel = storage.load_slide(project_id, slide_id)
-                        if s_cancel.status == "queued":
-                            s_cancel.status = "pending"
-                            storage.save_slide(project_id, s_cancel)
-                    except Exception:
-                        pass
-                    continue
-                _active_job = (project_id, slide_id)
+        with _queue_cond:
+            while not _pending_queue and not _worker_stop:
+                _queue_cond.wait()
+            if _worker_stop and not _pending_queue:
+                return
+            project_id, slide_id, settings = _pending_queue.popleft()
+            _queued_keys.discard((project_id, slide_id))
+            _active_job = (project_id, slide_id)
+            _active_filename = None
 
+        try:
             slide = storage.load_slide(project_id, slide_id)
-            with _queue_lock:
+            with _queue_cond:
                 _active_filename = slide.filename
             slide.status = "running"
             slide.error_message = None
             slide.settings = settings
-            storage.save_slide(project_id, slide)
+            if not storage.save_slide_if_exists(project_id, slide):
+                continue
 
             img_path = storage.get_slide_image_path(project_id, slide_id)
             eggs, runtime_sec, w, h = segmenter.segment_image(
@@ -114,9 +176,10 @@ def _worker_loop() -> None:
                 settings=settings,
             )
 
+            # Re-load latest slide metadata/assessment/scale and ensure it wasn't deleted mid-run
             slide = storage.load_slide(project_id, slide_id)
             for egg in eggs:
-                compute_egg_metrics(egg, w, h, slide.scale_um_per_px)
+                compute_egg_metrics(egg, w, h, slide.scale_um_per_px, preserve_manual_axes=True)
             slide.eggs = apply_filters_to_eggs(
                 eggs,
                 min_diameter_um=settings.min_diameter_um,
@@ -128,31 +191,63 @@ def _worker_loop() -> None:
             slide.status = "done"
             slide.runtime_sec = runtime_sec
             slide.error_message = None
-            storage.save_slide(project_id, slide)
-            with _queue_lock:
+            if storage.save_slide_if_exists(project_id, slide):
+                ml_classifier.remove_slide_samples(project_id, slide_id)
+            with _queue_cond:
                 _batch_completed += 1
                 _batch_runtimes.append(runtime_sec)
                 if len(_batch_runtimes) > 20:
                     _batch_runtimes.pop(0)
+        except FileNotFoundError:
+            # Slide or project deleted while queued/running — do not resurrect
+            with _queue_cond:
+                _batch_completed += 1
         except Exception as exc:
             try:
                 slide = storage.load_slide(project_id, slide_id)
                 slide.status = "error"
                 slide.error_message = str(exc)
-                storage.save_slide(project_id, slide)
+                storage.save_slide_if_exists(project_id, slide)
             except Exception:
                 pass
-            with _queue_lock:
+            with _queue_cond:
                 _batch_completed += 1
         finally:
-            with _queue_lock:
+            with _queue_cond:
                 _active_job = None
                 _active_filename = None
-                if _job_queue.empty():
+                if not _pending_queue:
                     _batch_total = 0
                     _batch_completed = 0
-            _job_queue.task_done()
+                _queue_cond.notify_all()
 
+
+def shutdown_worker(timeout_sec: float = 4.0) -> None:
+    """Gracefully drain queued items and allow any active disk write to finish before exit."""
+    global _worker_stop, _batch_total, _batch_completed
+    drained: list[tuple[str, str]] = []
+    with _queue_cond:
+        _worker_stop = True
+        while _pending_queue:
+            pid, sid, _ = _pending_queue.popleft()
+            _queued_keys.discard((pid, sid))
+            drained.append((pid, sid))
+        _batch_total = 1 if _active_job else 0
+        _batch_completed = 0
+        _queue_cond.notify_all()
+    for pid, sid in drained:
+        try:
+            s = storage.load_slide(pid, sid)
+            if s.status == "queued":
+                s.status = "pending"
+                storage.save_slide_if_exists(pid, s)
+        except Exception:
+            pass
+    _worker_thread.join(timeout=timeout_sec)
+
+
+# Reset any slides left stuck in running/queued by a previous crash or desktop exit
+storage.recover_stale_jobs()
 
 _worker_thread = threading.Thread(target=_worker_loop, daemon=True)
 _worker_thread.start()
@@ -160,21 +255,25 @@ _worker_thread.start()
 
 def _enqueue_slide(project_id: str, slide_id: str, settings: SegmentationSettings) -> SlideData:
     global _batch_total
-    slide = storage.load_slide(project_id, slide_id)
-    slide.status = "queued"
-    slide.error_message = None
-    slide.settings = settings
-    storage.save_slide(project_id, slide)
-    with _queue_lock:
-        _cancelled_slides.discard((project_id, slide_id))
+    key = (project_id, slide_id)
+    with _queue_cond:
+        if _active_job == key or key in _queued_keys:
+            return storage.load_slide(project_id, slide_id)
+        slide = storage.load_slide(project_id, slide_id)
+        slide.status = "queued"
+        slide.error_message = None
+        slide.settings = settings
+        storage.save_slide(project_id, slide)
+        _queued_keys.add(key)
+        _pending_queue.append((project_id, slide_id, settings.model_copy()))
         _batch_total += 1
-    _job_queue.put((project_id, slide_id, settings))
-    return slide
+        _queue_cond.notify()
+        return slide
 
 
 @app.get("/api/status")
 def get_status():
-    with _queue_lock:
+    with _queue_cond:
         active = (
             {
                 "project_id": _active_job[0],
@@ -184,7 +283,7 @@ def get_status():
             if _active_job
             else None
         )
-        qsize = _job_queue.qsize()
+        qsize = len(_pending_queue)
         avg_sec = (
             round(sum(_batch_runtimes) / len(_batch_runtimes), 1)
             if _batch_runtimes
@@ -211,29 +310,24 @@ def get_status():
 def cancel_batch_queue():
     """Cancel all queued (not yet running) slides in the batch queue."""
     global _batch_total, _batch_completed
-    cancelled = 0
-    drained: list[tuple[str, str, SegmentationSettings]] = []
-    with _queue_lock:
-        while True:
-            try:
-                item = _job_queue.get_nowait()
-                drained.append(item)
-                _job_queue.task_done()
-            except queue.Empty:
-                break
-        for pid, sid, _ in drained:
-            _cancelled_slides.add((pid, sid))
-            cancelled += 1
-            try:
-                s = storage.load_slide(pid, sid)
-                if s.status == "queued":
-                    s.status = "pending"
-                    storage.save_slide(pid, s)
-            except Exception:
-                pass
+    drained: list[tuple[str, str]] = []
+    with _queue_cond:
+        while _pending_queue:
+            pid, sid, _ = _pending_queue.popleft()
+            _queued_keys.discard((pid, sid))
+            drained.append((pid, sid))
         _batch_total = 1 if _active_job else 0
         _batch_completed = 0
-    return {"ok": True, "cancelled_queued": cancelled}
+
+    for pid, sid in drained:
+        try:
+            s = storage.load_slide(pid, sid)
+            if s.status == "queued":
+                s.status = "pending"
+                storage.save_slide_if_exists(pid, s)
+        except Exception:
+            pass
+    return {"ok": True, "cancelled_queued": len(drained)}
 
 
 # ---------------- Projects ----------------
@@ -250,24 +344,29 @@ def create_project(req: CreateProjectRequest):
 
 @app.get("/api/projects/{project_id}", response_model=ProjectDetail)
 def get_project(project_id: str):
-    try:
-        return storage.get_project_detail(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
+    return storage.get_project_detail(project_id)
 
 
 @app.delete("/api/projects/{project_id}")
 def delete_project(project_id: str):
+    # Remove any queued jobs for this project before deleting files
+    with _queue_cond:
+        kept = deque()
+        while _pending_queue:
+            item = _pending_queue.popleft()
+            if item[0] == project_id:
+                _queued_keys.discard((item[0], item[1]))
+            else:
+                kept.append(item)
+        _pending_queue.extend(kept)
     storage.delete_project(project_id)
+    ml_classifier.remove_project_samples(project_id)
     return {"ok": True}
 
 
 @app.put("/api/projects/{project_id}/presets", response_model=ProjectDetail)
 def update_presets(project_id: str, presets: list[ScalePreset]):
-    try:
-        meta = storage.load_project_meta(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
+    meta = storage.load_project_meta(project_id)
     saved = storage.save_global_presets(presets)
     meta.presets = saved
     storage.save_project_meta(meta)
@@ -276,51 +375,99 @@ def update_presets(project_id: str, presets: list[ScalePreset]):
 
 # ---------------- Slides & Metadata / Assessment ----------------
 
+async def _read_upload_capped(upload: UploadFile, max_bytes: int = MAX_UPLOAD_FILE_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File '{upload.filename}' exceeds {max_bytes // (1024 * 1024)} MB limit",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/api/projects/{project_id}/slides", response_model=list[SlideData])
 async def upload_slides(
     project_id: str,
     files: list[UploadFile] = File(...),
     auto_segment: bool = Query(default=False),
-    max_dim: Optional[int] = Query(default=None),
+    max_dim: Optional[int] = Query(default=None, ge=256, le=4096),
 ):
-    try:
-        storage.load_project_meta(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
+    storage.load_project_meta(project_id)
 
     created: list[SlideData] = []
-    rec_dim = max_dim or segmenter.device_info["recommended_max_dim"]
+    rec_dim = max_dim if max_dim is not None else segmenter.device_info["recommended_max_dim"]
     for f in files:
-        content = await f.read()
+        content = await _read_upload_capped(f)
         if not content:
             continue
-        slide = storage.add_slide_from_bytes(project_id, Path(f.filename or "slide.tif").name, content)
+        fname = Path(f.filename or "slide.tif").name
+        slide = await asyncio.to_thread(storage.add_slide_from_bytes, project_id, fname, content)
         slide.settings.max_dim = rec_dim
-        storage.save_slide(project_id, slide)
+        await asyncio.to_thread(storage.save_slide, project_id, slide)
         if auto_segment:
-            slide = _enqueue_slide(project_id, slide.slide_id, slide.settings)
+            slide = await asyncio.to_thread(_enqueue_slide, project_id, slide.slide_id, slide.settings)
         created.append(slide)
     return created
 
 
-@app.post("/api/projects/{project_id}/import-folder")
-def import_folder(project_id: str, req: ImportFolderRequest):
-    """Import all TIFF/PNG/JPG slides directly from a local Windows path or Colab Google Drive path."""
-    try:
-        storage.load_project_meta(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    folder = Path(req.folder_path.strip().strip('"').strip("'")).expanduser()
-    if not folder.exists() or not folder.is_dir():
+def _validate_import_folder(folder: Path) -> Path:
+    if os.environ.get("OOCYTELAB_DISABLE_IMPORT_FOLDER", "").strip().lower() in ("1", "true", "yes"):
+        raise HTTPException(
+            status_code=403,
+            detail="Server folder import is disabled on public tunnel sessions. Use browser file upload instead.",
+        )
+    resolved = folder.resolve()
+    if not resolved.exists() or not resolved.is_dir():
         raise HTTPException(status_code=400, detail=f"Folder not found: {folder}")
 
+    roots_env = os.environ.get("OOCYTELAB_IMPORT_ROOTS", "").strip()
+    if roots_env:
+        allowed_roots = [Path(r.strip()).expanduser().resolve() for r in roots_env.split(os.pathsep) if r.strip()]
+        if allowed_roots and not any(resolved.is_relative_to(ar) for ar in allowed_roots):
+            raise HTTPException(
+                status_code=403,
+                detail="Folder path is outside the allowed import directories.",
+            )
+    return resolved
+
+
+@app.post("/api/projects/{project_id}/import-folder")
+def import_folder(project_id: str, req: ImportFolderRequest):
+    """Import TIFF/PNG/JPG slides from a local Windows path or allowed Colab Google Drive path."""
+    storage.load_project_meta(project_id)
+
+    raw_folder = Path(req.folder_path.strip().strip('"').strip("'")).expanduser()
+    folder = _validate_import_folder(raw_folder)
+
     exts = {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
-    iterator = folder.rglob("*") if req.recursive else folder.iterdir()
-    img_files = sorted(
-        [p for p in iterator if p.is_file() and p.suffix.lower() in exts],
-        key=lambda p: p.name.lower(),
-    )
+    img_files: list[Path] = []
+    visited_dirs: set[Path] = set()
+
+    def _collect(dir_path: Path) -> None:
+        rdir = dir_path.resolve()
+        if rdir in visited_dirs or not rdir.is_relative_to(folder):
+            return
+        visited_dirs.add(rdir)
+        for entry in sorted(dir_path.iterdir(), key=lambda p: p.name.lower()):
+            if len(img_files) >= MAX_IMPORT_FOLDER_FILES:
+                return
+            if entry.is_symlink():
+                target = entry.resolve()
+                if not target.is_relative_to(folder):
+                    continue
+            if entry.is_dir() and req.recursive:
+                _collect(entry)
+            elif entry.is_file() and entry.suffix.lower() in exts:
+                img_files.append(entry)
+
+    _collect(folder)
     if not img_files:
         raise HTTPException(status_code=400, detail="No .tif/.tiff/.png/.jpg images found in that folder")
 
@@ -332,6 +479,9 @@ def import_folder(project_id: str, req: ImportFolderRequest):
     skipped: list[str] = []
     for p in img_files:
         try:
+            if p.stat().st_size > MAX_UPLOAD_FILE_BYTES:
+                skipped.append(p.name)
+                continue
             slide = storage.add_slide_from_bytes(project_id, p.name, p.read_bytes())
             slide.settings = default_settings.model_copy()
             storage.save_slide(project_id, slide)
@@ -351,76 +501,83 @@ def import_folder(project_id: str, req: ImportFolderRequest):
 
 @app.get("/api/projects/{project_id}/slides/{slide_id}", response_model=SlideData)
 def get_slide(project_id: str, slide_id: str):
-    try:
-        return storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    return storage.load_slide(project_id, slide_id)
 
 
 @app.put("/api/projects/{project_id}/slides/{slide_id}/restore", response_model=SlideData)
 def restore_slide(project_id: str, slide_id: str, snapshot: SlideData):
-    """Restore a slide to a previous snapshot for Undo/Redo persistence."""
+    """Restore a slide to a previous snapshot for Undo/Redo persistence (preserving server-owned fields)."""
+    if _is_slide_busy(project_id, slide_id):
+        raise HTTPException(status_code=409, detail="Cannot undo/redo while slide is queued or segmenting")
+    current = storage.load_slide(project_id, slide_id)
+
+    # Restore only user-editable content; keep server-owned image identity & non-transient status
+    current.scale_um_per_px = snapshot.scale_um_per_px
+    current.magnification_preset = snapshot.magnification_preset
+    current.metadata = snapshot.metadata
+    current.metadata_initialized = True
+    current.assessment = snapshot.assessment
+    current.settings = snapshot.settings
+    current.eggs = snapshot.eggs
+    if current.status in ("queued", "running"):
+        current.status = "done" if current.eggs else "pending"
+
+    storage.save_slide(project_id, current)
     try:
-        storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
-    snapshot.slide_id = slide_id
-    storage.save_slide(project_id, snapshot)
-    return snapshot
+        img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
+        ml_classifier.sync_slide_samples(project_id, slide_id, current.eggs, img_rgb=img_rgb)
+    except Exception:
+        ml_classifier.sync_slide_samples(project_id, slide_id, current.eggs, img_rgb=None)
+    return current
 
 
 @app.delete("/api/projects/{project_id}/slides/{slide_id}")
 def delete_slide(project_id: str, slide_id: str):
+    key = (project_id, slide_id)
+    with _queue_cond:
+        if key in _queued_keys:
+            _queued_keys.discard(key)
+            kept = deque(item for item in _pending_queue if (item[0], item[1]) != key)
+            _pending_queue.clear()
+            _pending_queue.extend(kept)
     storage.delete_slide(project_id, slide_id)
+    ml_classifier.remove_slide_samples(project_id, slide_id)
     return {"ok": True}
 
 
 @app.get("/api/projects/{project_id}/slides/{slide_id}/image")
 def get_slide_image(project_id: str, slide_id: str):
-    try:
-        path = storage.get_or_create_web_image(project_id, slide_id)
-        return FileResponse(path, media_type="image/jpeg")
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide image not found")
+    path = storage.get_or_create_web_image(project_id, slide_id)
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/projects/{project_id}/slides/{slide_id}/thumbnail")
 def get_slide_thumbnail(project_id: str, slide_id: str):
-    try:
-        path = storage.get_or_create_thumbnail(project_id, slide_id)
-        return FileResponse(path, media_type="image/jpeg")
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide thumbnail not found")
+    path = storage.get_or_create_thumbnail(project_id, slide_id)
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.put("/api/projects/{project_id}/slides/{slide_id}/metadata", response_model=SlideData)
 def update_slide_metadata(project_id: str, slide_id: str, metadata: SlideMetadata):
-    try:
-        slide = storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    slide = storage.load_slide(project_id, slide_id)
     slide.metadata = metadata
+    slide.metadata_initialized = True
     storage.save_slide(project_id, slide)
     return slide
 
 
 @app.post("/api/projects/{project_id}/slides/{slide_id}/metadata/reparse", response_model=SlideData)
 def reparse_slide_metadata(project_id: str, slide_id: str):
-    try:
-        slide = storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    slide = storage.load_slide(project_id, slide_id)
     slide.metadata = parse_slide_filename(slide.filename)
+    slide.metadata_initialized = True
     storage.save_slide(project_id, slide)
     return slide
 
 
 @app.put("/api/projects/{project_id}/slides/{slide_id}/assessment", response_model=SlideData)
 def update_slide_assessment(project_id: str, slide_id: str, assessment: OogenesisAssessment):
-    try:
-        slide = storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    slide = storage.load_slide(project_id, slide_id)
     slide.assessment = assessment
     storage.save_slide(project_id, slide)
     return slide
@@ -429,10 +586,7 @@ def update_slide_assessment(project_id: str, slide_id: str, assessment: Oogenesi
 @app.post("/api/projects/{project_id}/slides/{slide_id}/detect-scale-bar")
 def detect_scale_bar(project_id: str, slide_id: str):
     """Auto-detect a microscope-burned horizontal scale bar on the slide."""
-    try:
-        img_path = storage.get_slide_image_path(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide image not found")
+    img_path = storage.get_slide_image_path(project_id, slide_id)
     rgb = segmenter.load_rgb_image(img_path)
     result = detect_printed_scale_bar(rgb)
     if not result:
@@ -442,11 +596,8 @@ def detect_scale_bar(project_id: str, slide_id: str):
 
 @app.put("/api/projects/{project_id}/slides/{slide_id}/scale", response_model=SlideData)
 def update_slide_scale(project_id: str, slide_id: str, req: UpdateScaleRequest):
-    try:
-        meta = storage.load_project_meta(project_id)
-        slide = storage.load_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide or project not found")
+    meta = storage.load_project_meta(project_id)
+    slide = storage.load_slide(project_id, slide_id)
 
     def _recalc(s: SlideData) -> SlideData:
         s.scale_um_per_px = req.scale_um_per_px
@@ -462,6 +613,13 @@ def update_slide_scale(project_id: str, slide_id: str, req: UpdateScaleRequest):
             min_circularity=s.settings.min_circularity,
         )
         storage.save_slide(project_id, s)
+        # Re-sync cached ML features if any eggs on this slide were human-labeled (size features changed)
+        if any(e.human_label is not None for e in s.eggs):
+            try:
+                img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, s.slide_id))
+                ml_classifier.sync_slide_samples(project_id, s.slide_id, s.eggs, img_rgb=img_rgb)
+            except Exception:
+                pass
         return s
 
     if req.apply_to_all:
@@ -483,20 +641,13 @@ def update_slide_scale(project_id: str, slide_id: str, req: UpdateScaleRequest):
 
 @app.post("/api/projects/{project_id}/slides/{slide_id}/segment", response_model=SlideData)
 def segment_slide(project_id: str, slide_id: str, settings: SegmentationSettings):
-    try:
-        return _enqueue_slide(project_id, slide_id, settings)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    return _enqueue_slide(project_id, slide_id, settings)
 
 
 @app.post("/api/projects/{project_id}/batch-segment", response_model=ProjectDetail)
 def batch_segment(project_id: str, req: BatchRunRequest):
-    try:
-        meta = storage.load_project_meta(project_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    target_ids = req.slide_ids if req.slide_ids else meta.slide_order
+    meta = storage.load_project_meta(project_id)
+    target_ids = req.slide_ids if req.slide_ids is not None else meta.slide_order
     for sid in target_ids:
         try:
             slide = storage.load_slide(project_id, sid)
@@ -514,8 +665,6 @@ def batch_segment(project_id: str, req: BatchRunRequest):
 @app.post("/api/projects/{project_id}/slides/{slide_id}/eggs", response_model=SlideData)
 def add_egg(project_id: str, slide_id: str, req: AddEggRequest):
     slide = storage.load_slide(project_id, slide_id)
-    if len(req.polygon) < 3:
-        raise HTTPException(status_code=400, detail="Polygon needs at least 3 points")
     img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
     next_id = max((e.id for e in slide.eggs), default=0) + 1
     egg = EggObject(
@@ -540,13 +689,19 @@ def update_egg(project_id: str, slide_id: str, egg_id: int, req: UpdateEggReques
     if not target:
         raise HTTPException(status_code=404, detail="Egg not found")
 
-    if req.polygon is not None and len(req.polygon) >= 3:
+    img_rgb = None
+    if req.polygon is not None:
         target.polygon = req.polygon
         img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
         compute_egg_metrics(
-            target, slide.width, slide.height, slide.scale_um_per_px,
-            img_rgb=img_rgb, preserve_manual_axes=False
+            target,
+            slide.width,
+            slide.height,
+            slide.scale_um_per_px,
+            img_rgb=img_rgb,
+            preserve_manual_axes=False,
         )
+        ml_classifier.predict_eggs(img_rgb, [target])
     if req.included is not None:
         target.included = req.included
         if not req.included:
@@ -560,13 +715,13 @@ def update_egg(project_id: str, slide_id: str, egg_id: int, req: UpdateEggReques
     if req.note is not None:
         target.note = req.note
     if req.human_label is not None:
-        img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
-        target.human_label = req.human_label
-        target.is_uncertain = False
-        target.has_nucleus = req.human_label == "oocyte_nucleus"
-        target.included = req.human_label == "oocyte_nucleus"
-        target.excluded_reason = None if target.included else "manual"
+        if img_rgb is None:
+            img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
+        _apply_human_label_to_egg(target, req.human_label)
         ml_classifier.record_human_label(project_id, slide_id, target, req.human_label, img_rgb)
+    elif req.polygon is not None and target.human_label is not None and img_rgb is not None:
+        # Refresh cached ML feature vector when a labeled egg's polygon is edited
+        ml_classifier.record_human_label(project_id, slide_id, target, target.human_label, img_rgb)
 
     storage.save_slide(project_id, slide)
     return slide
@@ -578,7 +733,14 @@ def update_egg_axes(project_id: str, slide_id: str, egg_id: int, req: UpdateEggA
     target = next((e for e in slide.eggs if e.id == egg_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="Egg not found")
-    apply_manual_axes(target, req.major_line, req.minor_line, slide.scale_um_per_px)
+    apply_manual_axes(
+        target,
+        req.major_line,
+        req.minor_line,
+        slide.scale_um_per_px,
+        img_width=slide.width,
+        img_height=slide.height,
+    )
     storage.save_slide(project_id, slide)
     return slide
 
@@ -600,6 +762,7 @@ def delete_egg(project_id: str, slide_id: str, egg_id: int):
     slide = storage.load_slide(project_id, slide_id)
     slide.eggs = [e for e in slide.eggs if e.id != egg_id]
     storage.save_slide(project_id, slide)
+    ml_classifier.remove_egg_sample(project_id, slide_id, egg_id)
     return slide
 
 
@@ -613,11 +776,17 @@ def merge_eggs(project_id: str, slide_id: str, req: MergeEggsRequest):
 
     merged_poly = merge_polygons([e.polygon for e in selected], slide.width, slide.height)
     if not merged_poly:
-        raise HTTPException(status_code=400, detail="Failed to merge polygons")
+        raise HTTPException(
+            status_code=400,
+            detail="Selected eggs are too far apart to merge into a single contour",
+        )
 
     kept_id = min(e.id for e in selected)
     img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
     slide.eggs = [e for e in slide.eggs if e.id not in id_set]
+    for old_id in id_set:
+        ml_classifier.remove_egg_sample(project_id, slide_id, old_id)
+
     new_egg = EggObject(id=kept_id, polygon=merged_poly, source="merged", included=True)
     compute_egg_metrics(new_egg, slide.width, slide.height, slide.scale_um_per_px, img_rgb=img_rgb)
     ml_classifier.predict_eggs(img_rgb, [new_egg])
@@ -643,6 +812,7 @@ def split_egg(project_id: str, slide_id: str, req: SplitEggRequest):
 
     img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
     slide.eggs = [e for e in slide.eggs if e.id != req.egg_id]
+    ml_classifier.remove_egg_sample(project_id, slide_id, req.egg_id)
     next_id = max((e.id for e in slide.eggs), default=0) + 1
     children: list[EggObject] = []
     for idx, poly in enumerate(pieces):
@@ -665,8 +835,12 @@ def apply_filters(project_id: str, slide_id: str, req: ApplyFiltersRequest):
     img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
     for egg in slide.eggs:
         compute_egg_metrics(
-            egg, slide.width, slide.height, slide.scale_um_per_px,
-            img_rgb=img_rgb, preserve_manual_axes=True
+            egg,
+            slide.width,
+            slide.height,
+            slide.scale_um_per_px,
+            img_rgb=img_rgb,
+            preserve_manual_axes=True,
         )
     ml_classifier.predict_eggs(img_rgb, slide.eggs)
     slide.settings.min_diameter_um = req.min_diameter_um
@@ -701,22 +875,7 @@ def label_egg_for_ml(project_id: str, slide_id: str, egg_id: int, req: LabelEggR
         raise HTTPException(status_code=404, detail="Egg not found")
 
     img_rgb = segmenter.load_rgb_image(storage.get_slide_image_path(project_id, slide_id))
-    target.human_label = req.label
-    target.is_uncertain = False
-    target.has_nucleus = req.label == "oocyte_nucleus"
-    if req.label == "oocyte_nucleus":
-        target.included = True
-        target.excluded_reason = "manual_include"
-        target.tag = "oocyte"
-    elif req.label == "oocyte_no_nucleus":
-        target.included = False
-        target.excluded_reason = "manual"
-        target.tag = "non-equatorial"
-    else:
-        target.included = False
-        target.excluded_reason = "manual"
-        target.tag = "spermary"
-
+    _apply_human_label_to_egg(target, req.label)
     ml_status = ml_classifier.record_human_label(project_id, slide_id, target, req.label, img_rgb)
     storage.save_slide(project_id, slide)
     return {"slide": slide, "ml_status": ml_status}
@@ -768,10 +927,7 @@ def train_ml_model(req: TrainMLRequest):
 
 @app.post("/api/projects/{project_id}/slides/{slide_id}/ml-predict", response_model=SlideData)
 def predict_slide_ml(project_id: str, slide_id: str):
-    try:
-        return _repredict_slide(project_id, slide_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    return _repredict_slide(project_id, slide_id)
 
 
 @app.delete("/api/ml/reset", response_model=MLModelStatus)
@@ -783,49 +939,38 @@ def reset_ml_model():
 
 @app.get("/api/projects/{project_id}/export/csv")
 def export_csv(project_id: str, include_excluded: bool = Query(default=False)):
-    try:
-        meta = storage.load_project_meta(project_id)
-        csv_text = storage.export_project_csv(project_id, include_excluded=include_excluded)
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in meta.name)
-        return Response(
-            content=csv_text.encode("utf-8-sig"),
-            media_type="text/csv",
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}_eggs.csv"'},
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
+    meta = storage.load_project_meta(project_id)
+    csv_text = storage.export_project_csv(project_id, include_excluded=include_excluded)
+    return Response(
+        content=csv_text.encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={"Content-Disposition": _content_disposition(meta.name, "_eggs.csv")},
+    )
 
 
 @app.get("/api/projects/{project_id}/export/excel")
 def export_excel(project_id: str, include_excluded: bool = Query(default=False)):
-    try:
-        meta = storage.load_project_meta(project_id)
-        xlsx_bytes = storage.export_project_excel(project_id, include_excluded=include_excluded)
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in meta.name)
-        return Response(
-            content=xlsx_bytes,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}_eggs.xlsx"'},
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Project not found")
+    meta = storage.load_project_meta(project_id)
+    xlsx_bytes = storage.export_project_excel(project_id, include_excluded=include_excluded)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": _content_disposition(meta.name, "_eggs.xlsx")},
+    )
 
 
 @app.get("/api/projects/{project_id}/slides/{slide_id}/export/overlay")
 def export_overlay(project_id: str, slide_id: str, include_excluded: bool = Query(default=False)):
-    try:
-        slide = storage.load_slide(project_id, slide_id)
-        png_bytes = storage.render_annotated_overlay(
-            project_id, slide_id, include_excluded=include_excluded
-        )
-        stem = Path(slide.filename).stem
-        return Response(
-            content=png_bytes,
-            media_type="image/png",
-            headers={"Content-Disposition": f'attachment; filename="{stem}_annotated.png"'},
-        )
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Slide not found")
+    slide = storage.load_slide(project_id, slide_id)
+    png_bytes = storage.render_annotated_overlay(
+        project_id, slide_id, include_excluded=include_excluded
+    )
+    stem = Path(slide.filename).stem or slide.slide_id
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Content-Disposition": _content_disposition(stem, "_annotated.png")},
+    )
 
 
 _DIST_DIR = get_frontend_dist_dir()

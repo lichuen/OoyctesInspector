@@ -45,6 +45,7 @@ interface SlideCanvasProps {
   redoCount: number;
   onUndo: () => void;
   onRedo: () => void;
+  shortcutsDisabled?: boolean;
 }
 
 const PALETTE = [
@@ -108,6 +109,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   redoCount,
   onUndo,
   onRedo,
+  shortcutsDisabled = false,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -156,6 +158,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     t0: number;
     t1: number;
     prevPerp: [number, number];
+    moved: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -165,7 +168,17 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     setEllipseDraft(null);
     setAxisDrag(null);
     if (tool !== 'scale_bar') setScaleLine(null);
-  }, [tool, slide?.slide_id]);
+  }, [tool]);
+
+  // Always reset transient tool drafts & scale bar when switching slides (never leak scale bar across slides)
+  useEffect(() => {
+    setMergeIds([]);
+    setSplitLine(null);
+    setPolyDraft([]);
+    setEllipseDraft(null);
+    setAxisDrag(null);
+    setScaleLine(null);
+  }, [slide?.slide_id]);
 
   // Populate scaleLine and zoom in cleanly when Auto-detect scale bar finds a printed bar
   useEffect(() => {
@@ -214,15 +227,22 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
       setImgLoaded(false);
       return;
     }
+    let cancelled = false;
     setImgLoaded(false);
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      if (cancelled) return;
       imgRef.current = img;
       setImgLoaded(true);
-      requestAnimationFrame(() => fitToView());
+      requestAnimationFrame(() => {
+        if (!cancelled) fitToView();
+      });
     };
     img.src = imageUrl;
+    return () => {
+      cancelled = true;
+    };
   }, [imageUrl, fitToView]);
 
   const screenToImg = useCallback(
@@ -279,13 +299,19 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   // Keyboard shortcuts (fit, stage grading 1-5/A, ML labeling N/X/S, Tab to cycle eggs)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement instanceof HTMLInputElement ||
-        document.activeElement instanceof HTMLTextAreaElement ||
-        document.activeElement instanceof HTMLSelectElement
-      ) {
-        return;
-      }
+      if (shortcutsDisabled) return;
+      // Never hijack browser/system shortcuts (Ctrl+S, Ctrl+F, Ctrl+A, Ctrl+1..5, etc.)
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const el = document.activeElement;
+      const isTextControl =
+        el instanceof HTMLTextAreaElement ||
+        el instanceof HTMLSelectElement ||
+        (el instanceof HTMLElement && el.isContentEditable) ||
+        (el instanceof HTMLInputElement &&
+          !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(el.type));
+      if (isTextControl) return;
+
       if (e.key === 'f' || e.key === 'F') {
         fitToView();
       } else if (e.key === 'Escape') {
@@ -296,9 +322,17 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
         setScaleLine(null);
         setAxisDrag(null);
       } else if (e.key === 'Enter' && tool === 'draw_poly' && polyDraft.length >= 3) {
+        if (el instanceof HTMLButtonElement) return;
+        e.preventDefault();
         onAddEgg(polyDraft);
         setPolyDraft([]);
       } else if (e.key === 'Tab' && slide && slide.eggs.length > 0) {
+        // Only cycle eggs with Tab when focus is on body or canvas stage (preserve Tab navigation elsewhere)
+        const inCanvas =
+          el === document.body ||
+          el === null ||
+          (containerRef.current !== null && containerRef.current.contains(el));
+        if (!inCanvas) return;
         e.preventDefault();
         const visible = slide.eggs.filter((egg) => showExcluded || egg.included);
         if (visible.length === 0) return;
@@ -329,6 +363,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    shortcutsDisabled,
     fitToView,
     tool,
     polyDraft,
@@ -372,125 +407,132 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
     const invScale = 1 / view.scale;
 
-    if (slide && showMasks) {
-      for (const egg of slide.eggs) {
-        if (!egg.included && !showExcluded) continue;
-        if (egg.polygon.length < 3) continue;
+    if (slide) {
+      if (showMasks) {
+        for (const egg of slide.eggs) {
+          if (!egg.included && !showExcluded) continue;
+          if (egg.polygon.length < 3) continue;
 
-        const isSelected = egg.id === selectedEggId;
-        const isHovered = egg.id === hoveredEggId;
-        const isMergePicked = mergeIds.includes(egg.id);
-        const baseColor = egg.is_uncertain
-          ? '#f59e0b'
-          : egg.included
-            ? PALETTE[(egg.id - 1) % PALETTE.length]
-            : '#94a3b8';
+          const isSelected = egg.id === selectedEggId;
+          const isHovered = egg.id === hoveredEggId;
+          const isMergePicked = mergeIds.includes(egg.id);
+          const baseColor = egg.is_uncertain
+            ? '#f59e0b'
+            : egg.included
+              ? PALETTE[(egg.id - 1) % PALETTE.length]
+              : '#94a3b8';
 
-        ctx.beginPath();
-        ctx.moveTo(egg.polygon[0][0], egg.polygon[0][1]);
-        for (let i = 1; i < egg.polygon.length; i++) {
-          ctx.lineTo(egg.polygon[i][0], egg.polygon[i][1]);
-        }
-        ctx.closePath();
-
-        ctx.fillStyle = isMergePicked
-          ? 'rgba(56, 189, 248, 0.38)'
-          : isSelected
-            ? 'rgba(15, 118, 110, 0.32)'
-            : egg.is_uncertain
-              ? 'rgba(245, 158, 11, 0.22)'
-              : egg.included
-                ? isHovered
-                  ? 'rgba(16, 185, 129, 0.28)'
-                  : 'rgba(16, 185, 129, 0.14)'
-                : 'rgba(148, 163, 184, 0.14)';
-        ctx.fill();
-
-        ctx.lineWidth =
-          (isSelected || isMergePicked ? 3 : egg.is_uncertain || isHovered ? 2.5 : 1.8) * invScale;
-        ctx.strokeStyle = isMergePicked
-          ? '#38bdf8'
-          : isSelected
-            ? '#ffffff'
-            : baseColor;
-        if (!egg.included) {
-          ctx.setLineDash([6 * invScale, 5 * invScale]);
-        } else {
-          ctx.setLineDash([]);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Detected nucleus outline
-        if (egg.included && egg.has_nucleus && egg.nucleus_polygon && egg.nucleus_polygon.length >= 3) {
           ctx.beginPath();
-          ctx.moveTo(egg.nucleus_polygon[0][0], egg.nucleus_polygon[0][1]);
-          for (let i = 1; i < egg.nucleus_polygon.length; i++) {
-            ctx.lineTo(egg.nucleus_polygon[i][0], egg.nucleus_polygon[i][1]);
+          ctx.moveTo(egg.polygon[0][0], egg.polygon[0][1]);
+          for (let i = 1; i < egg.polygon.length; i++) {
+            ctx.lineTo(egg.polygon[i][0], egg.polygon[i][1]);
           }
           ctx.closePath();
-          ctx.strokeStyle = '#e879f9';
-          ctx.lineWidth = 1.6 * invScale;
-          ctx.setLineDash([4 * invScale, 3 * invScale]);
+
+          ctx.fillStyle = isMergePicked
+            ? 'rgba(56, 189, 248, 0.38)'
+            : isSelected
+              ? 'rgba(15, 118, 110, 0.32)'
+              : egg.is_uncertain
+                ? 'rgba(245, 158, 11, 0.22)'
+                : egg.included
+                  ? isHovered
+                    ? 'rgba(16, 185, 129, 0.28)'
+                    : 'rgba(16, 185, 129, 0.14)'
+                  : 'rgba(148, 163, 184, 0.14)';
+          ctx.fill();
+
+          ctx.lineWidth =
+            (isSelected || isMergePicked ? 3 : egg.is_uncertain || isHovered ? 2.5 : 1.8) * invScale;
+          ctx.strokeStyle = isMergePicked
+            ? '#38bdf8'
+            : isSelected
+              ? '#ffffff'
+              : baseColor;
+          if (!egg.included) {
+            ctx.setLineDash([6 * invScale, 5 * invScale]);
+          } else {
+            ctx.setLineDash([]);
+          }
           ctx.stroke();
           ctx.setLineDash([]);
+
+          // Detected nucleus outline
+          if (egg.included && egg.has_nucleus && egg.nucleus_polygon && egg.nucleus_polygon.length >= 3) {
+            ctx.beginPath();
+            ctx.moveTo(egg.nucleus_polygon[0][0], egg.nucleus_polygon[0][1]);
+            for (let i = 1; i < egg.nucleus_polygon.length; i++) {
+              ctx.lineTo(egg.nucleus_polygon[i][0], egg.nucleus_polygon[i][1]);
+            }
+            ctx.closePath();
+            ctx.strokeStyle = '#e879f9';
+            ctx.lineWidth = 1.6 * invScale;
+            ctx.setLineDash([4 * invScale, 3 * invScale]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
         }
+      }
 
-        // Major & minor Feret axis crosshairs (live drag overrides saved line)
-        const majLine =
-          axisDrag && axisDrag.handle.eggId === egg.id ? axisDrag.majorLine : egg.major_line;
-        const minLine =
-          axisDrag && axisDrag.handle.eggId === egg.id ? axisDrag.minorLine : egg.minor_line;
+      if (showAxes) {
+        for (const egg of slide.eggs) {
+          if (!egg.included && !showExcluded) continue;
+          const isSelected = egg.id === selectedEggId;
+          const majLine =
+            axisDrag && axisDrag.handle.eggId === egg.id ? axisDrag.majorLine : egg.major_line;
+          const minLine =
+            axisDrag && axisDrag.handle.eggId === egg.id ? axisDrag.minorLine : egg.minor_line;
 
-        if (showAxes && (egg.included || isSelected) && majLine.length === 2 && minLine.length === 2) {
-          ctx.lineWidth = (isSelected ? 2.2 : 1.6) * invScale;
-          ctx.setLineDash(isSelected ? [] : [5 * invScale, 3 * invScale]);
+          if ((egg.included || isSelected) && majLine.length === 2 && minLine.length === 2) {
+            ctx.lineWidth = (isSelected ? 2.2 : 1.6) * invScale;
+            ctx.setLineDash(isSelected ? [] : [5 * invScale, 3 * invScale]);
 
-          ctx.beginPath();
-          ctx.strokeStyle = '#ef4444';
-          ctx.moveTo(majLine[0][0], majLine[0][1]);
-          ctx.lineTo(majLine[1][0], majLine[1][1]);
-          ctx.stroke();
+            ctx.beginPath();
+            ctx.strokeStyle = '#ef4444';
+            ctx.moveTo(majLine[0][0], majLine[0][1]);
+            ctx.lineTo(majLine[1][0], majLine[1][1]);
+            ctx.stroke();
 
-          ctx.beginPath();
-          ctx.strokeStyle = '#facc15';
-          ctx.moveTo(minLine[0][0], minLine[0][1]);
-          ctx.lineTo(minLine[1][0], minLine[1][1]);
-          ctx.stroke();
+            ctx.beginPath();
+            ctx.strokeStyle = '#facc15';
+            ctx.moveTo(minLine[0][0], minLine[0][1]);
+            ctx.lineTo(minLine[1][0], minLine[1][1]);
+            ctx.stroke();
 
-          ctx.setLineDash([]);
+            ctx.setLineDash([]);
 
-          // Draw draggable endpoint handles on the selected egg in select mode
-          if (isSelected && tool === 'select') {
-            const drawHandle = (pt: [number, number], fill: string, active: boolean) => {
-              ctx.beginPath();
-              ctx.arc(pt[0], pt[1], (active ? 6.5 : 5) * invScale, 0, Math.PI * 2);
-              ctx.fillStyle = fill;
-              ctx.fill();
-              ctx.lineWidth = 1.8 * invScale;
-              ctx.strokeStyle = '#ffffff';
-              ctx.stroke();
-            };
-            drawHandle(
-              majLine[0],
-              '#ef4444',
-              hoveredHandle?.which === 'major' && hoveredHandle.endpointIdx === 0
-            );
-            drawHandle(
-              majLine[1],
-              '#ef4444',
-              hoveredHandle?.which === 'major' && hoveredHandle.endpointIdx === 1
-            );
-            drawHandle(
-              minLine[0],
-              '#facc15',
-              hoveredHandle?.which === 'minor' && hoveredHandle.endpointIdx === 0
-            );
-            drawHandle(
-              minLine[1],
-              '#facc15',
-              hoveredHandle?.which === 'minor' && hoveredHandle.endpointIdx === 1
-            );
+            // Draw draggable endpoint handles on the selected egg in select mode
+            if (isSelected && tool === 'select') {
+              const drawHandle = (pt: [number, number], fill: string, active: boolean) => {
+                ctx.beginPath();
+                ctx.arc(pt[0], pt[1], (active ? 6.5 : 5) * invScale, 0, Math.PI * 2);
+                ctx.fillStyle = fill;
+                ctx.fill();
+                ctx.lineWidth = 1.8 * invScale;
+                ctx.strokeStyle = '#ffffff';
+                ctx.stroke();
+              };
+              drawHandle(
+                majLine[0],
+                '#ef4444',
+                hoveredHandle?.which === 'major' && hoveredHandle.endpointIdx === 0
+              );
+              drawHandle(
+                majLine[1],
+                '#ef4444',
+                hoveredHandle?.which === 'major' && hoveredHandle.endpointIdx === 1
+              );
+              drawHandle(
+                minLine[0],
+                '#facc15',
+                hoveredHandle?.which === 'minor' && hoveredHandle.endpointIdx === 0
+              );
+              drawHandle(
+                minLine[1],
+                '#facc15',
+                hoveredHandle?.which === 'minor' && hoveredHandle.endpointIdx === 1
+              );
+            }
           }
         }
       }
@@ -658,24 +700,45 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     return () => ro.disconnect();
   }, [draw]);
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
+  // Non-passive wheel listener so preventDefault works cleanly and blocks Ctrl+wheel browser zoom
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      setView((prev) => {
+        const nextScale = Math.min(12, Math.max(0.05, prev.scale * factor));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          x: mx - (mx - prev.x) * ratio,
+          y: my - (my - prev.y) * ratio,
+        };
+      });
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [slide?.slide_id]);
+
+  const zoomAtCenter = useCallback((factor: number) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const cx = container.clientWidth / 2;
+    const cy = container.clientHeight / 2;
     setView((prev) => {
       const nextScale = Math.min(12, Math.max(0.05, prev.scale * factor));
       const ratio = nextScale / prev.scale;
       return {
         scale: nextScale,
-        x: mx - (mx - prev.x) * ratio,
-        y: my - (my - prev.y) * ratio,
+        x: cx - (cx - prev.x) * ratio,
+        y: cy - (cy - prev.y) * ratio,
       };
     });
-  };
+  }, []);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (!slide) return;
@@ -729,6 +792,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             t0,
             t1,
             prevPerp: [px, py],
+            moved: false,
           });
           return;
         }
@@ -759,6 +823,8 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     } else if (tool === 'draw_ellipse') {
       setEllipseDraft({ x1: ix, y1: iy, x2: ix, y2: iy });
     } else if (tool === 'draw_poly') {
+      const rx = Math.round(ix * 10) / 10;
+      const ry = Math.round(iy * 10) / 10;
       if (polyDraft.length >= 3) {
         const [fx, fy] = polyDraft[0];
         if (Math.hypot(ix - fx, iy - fy) < 12 / view.scale) {
@@ -767,7 +833,14 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           return;
         }
       }
-      setPolyDraft((prev) => [...prev, [Math.round(ix * 10) / 10, Math.round(iy * 10) / 10]]);
+      // Deduplicate rapid double-click vertices within 2 screen pixels of previous vertex
+      if (polyDraft.length > 0) {
+        const [lx, ly] = polyDraft[polyDraft.length - 1];
+        if (Math.hypot(rx - lx, ry - ly) < Math.max(1.5, 2 / view.scale)) {
+          return;
+        }
+      }
+      setPolyDraft((prev) => [...prev, [rx, ry]]);
     } else if (tool === 'scale_bar') {
       setScaleLine({ x1: ix, y1: iy, x2: ix, y2: iy, finalized: false });
     }
@@ -777,8 +850,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     const [ix, iy] = screenToImg(e.clientX, e.clientY);
     setCursorImgPos([ix, iy]);
 
-    if (axisDrag) {
-      const pt: [number, number] = [Math.round(ix * 10) / 10, Math.round(iy * 10) / 10];
+    if (axisDrag && slide) {
+      const clampedX = Math.max(0, Math.min(slide.width - 1, ix));
+      const clampedY = Math.max(0, Math.min(slide.height - 1, iy));
+      const pt: [number, number] = [
+        Math.round(clampedX * 10) / 10,
+        Math.round(clampedY * 10) / 10,
+      ];
       setAxisDrag((prev) => {
         if (!prev) return null;
         if (prev.handle.which === 'major') {
@@ -798,21 +876,20 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           }
           const intX = a0[0] + prev.interFrac * (a1[0] - a0[0]);
           const intY = a0[1] + prev.interFrac * (a1[1] - a0[1]);
+          const clampPt = (x: number, y: number): [number, number] => [
+            Math.round(Math.max(0, Math.min(slide.width - 1, x)) * 10) / 10,
+            Math.round(Math.max(0, Math.min(slide.height - 1, y)) * 10) / 10,
+          ];
           const nextMinor: [number, number][] = [
-            [
-              Math.round((intX + prev.t0 * px) * 10) / 10,
-              Math.round((intY + prev.t0 * py) * 10) / 10,
-            ],
-            [
-              Math.round((intX + prev.t1 * px) * 10) / 10,
-              Math.round((intY + prev.t1 * py) * 10) / 10,
-            ],
+            clampPt(intX + prev.t0 * px, intY + prev.t0 * py),
+            clampPt(intX + prev.t1 * px, intY + prev.t1 * py),
           ];
           return {
             ...prev,
             majorLine: nextMajor,
             minorLine: nextMinor,
             prevPerp: [px, py],
+            moved: true,
           };
         } else {
           // Dragging yellow minor endpoint slides & resizes strictly perpendicular (90 deg) to red major axis
@@ -830,16 +907,16 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
           const nextT0 = prev.handle.endpointIdx === 0 ? tDragged : prev.t0;
           const nextT1 = prev.handle.endpointIdx === 1 ? tDragged : prev.t1;
+          // Prevent zero-length minor axis collapse
+          if (Math.abs(nextT1 - nextT0) < 2) return prev;
 
+          const clampPt = (x: number, y: number): [number, number] => [
+            Math.round(Math.max(0, Math.min(slide.width - 1, x)) * 10) / 10,
+            Math.round(Math.max(0, Math.min(slide.height - 1, y)) * 10) / 10,
+          ];
           const nextMinor: [number, number][] = [
-            [
-              Math.round((intX + nextT0 * px) * 10) / 10,
-              Math.round((intY + nextT0 * py) * 10) / 10,
-            ],
-            [
-              Math.round((intX + nextT1 * px) * 10) / 10,
-              Math.round((intY + nextT1 * py) * 10) / 10,
-            ],
+            clampPt(intX + nextT0 * px, intY + nextT0 * py),
+            clampPt(intX + nextT1 * px, intY + nextT1 * py),
           ];
           return {
             ...prev,
@@ -847,6 +924,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             interFrac: s / la,
             t0: nextT0,
             t1: nextT1,
+            moved: true,
           };
         }
       });
@@ -896,9 +974,11 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     }
   };
 
-  const handleMouseUp = () => {
+  const finishPointerInteraction = useCallback(() => {
     if (axisDrag) {
-      onUpdateEggAxes(axisDrag.handle.eggId, axisDrag.majorLine, axisDrag.minorLine);
+      if (axisDrag.moved) {
+        onUpdateEggAxes(axisDrag.handle.eggId, axisDrag.majorLine, axisDrag.minorLine);
+      }
       setAxisDrag(null);
       return;
     }
@@ -910,12 +990,20 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
     if (splitLine && slide) {
       if (splitLine.length >= 2) {
-        const mid = splitLine[Math.floor(splitLine.length / 2)];
-        let target = hitTestEgg(mid[0], mid[1]);
-        if (!target) {
-          for (const pt of splitLine) {
-            target = hitTestEgg(pt[0], pt[1]);
-            if (target) break;
+        let target: EggObject | null = null;
+        // Sample interpolated points along every cut segment so fast drags never miss small eggs
+        outer: for (let i = 0; i < splitLine.length - 1; i++) {
+          const [x1, y1] = splitLine[i];
+          const [x2, y2] = splitLine[i + 1];
+          const segLen = Math.hypot(x2 - x1, y2 - y1);
+          const steps = Math.max(2, Math.ceil(segLen / 4));
+          for (let s = 0; s <= steps; s++) {
+            const f = s / steps;
+            const hit = hitTestEgg(x1 + (x2 - x1) * f, y1 + (y2 - y1) * f);
+            if (hit) {
+              target = hit;
+              break outer;
+            }
           }
         }
         if (target) {
@@ -955,12 +1043,50 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
         setScaleLine(null);
       }
     }
+  }, [
+    axisDrag,
+    isPanning,
+    splitLine,
+    slide,
+    ellipseDraft,
+    scaleLine,
+    hitTestEgg,
+    onUpdateEggAxes,
+    onSplitEgg,
+    onAddEgg,
+  ]);
+
+  // Attach window-level mouseup/blur while dragging or panning so releases outside canvas never stick
+  const isPointerActive = Boolean(
+    axisDrag || isPanning || splitLine || ellipseDraft || (scaleLine && !scaleLine.finalized)
+  );
+  useEffect(() => {
+    if (!isPointerActive) return;
+    const onWinUp = () => finishPointerInteraction();
+    window.addEventListener('mouseup', onWinUp);
+    window.addEventListener('blur', onWinUp);
+    return () => {
+      window.removeEventListener('mouseup', onWinUp);
+      window.removeEventListener('blur', onWinUp);
+    };
+  }, [isPointerActive, finishPointerInteraction]);
+
+  const handleMouseUp = () => {
+    finishPointerInteraction();
   };
 
   const handleDoubleClick = () => {
     if (tool === 'draw_poly' && polyDraft.length >= 3) {
-      onAddEgg(polyDraft);
-      setPolyDraft([]);
+      // Ensure at least 3 distinct points before submitting
+      const deduped = polyDraft.filter((pt, idx) => {
+        if (idx === 0) return true;
+        const prev = polyDraft[idx - 1];
+        return Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= 1.0;
+      });
+      if (deduped.length >= 3) {
+        onAddEgg(deduped);
+        setPolyDraft([]);
+      }
     }
   };
 
@@ -1120,9 +1246,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           <div className="tool-divider" />
           <button
             className="tool-btn"
-            onClick={() =>
-              setView((v) => ({ ...v, scale: Math.max(0.05, v.scale / 1.25) }))
-            }
+            onClick={() => zoomAtCenter(1 / 1.25)}
             title="Zoom out"
           >
             <ZoomOut size={14} />
@@ -1135,9 +1259,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           </span>
           <button
             className="tool-btn"
-            onClick={() =>
-              setView((v) => ({ ...v, scale: Math.min(12, v.scale * 1.25) }))
-            }
+            onClick={() => zoomAtCenter(1.25)}
             title="Zoom in"
           >
             <ZoomIn size={14} />
@@ -1164,7 +1286,6 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           <canvas
             ref={canvasRef}
             style={{ cursor: cursorStyle }}
-            onWheel={handleWheel}
             onMouseDown={handleMouseDown}
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}

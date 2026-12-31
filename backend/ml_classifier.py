@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,13 +79,21 @@ class HybridEggClassifier:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cnn_lock = threading.Lock()
         self._cnn = None
+        self._cnn_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._cnn_failed = False
         self._cnn_dim = 576
         self._pipeline: Optional[Pipeline] = None
         self._classes: list[str] = []
         self._status = self._load_status()
         self._load_model_if_exists()
+
+    @staticmethod
+    def _atomic_write_text(path: Path, text: str) -> None:
+        tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
 
     def _load_status(self) -> MLModelStatus:
         if STATUS_PATH.exists():
@@ -96,7 +105,7 @@ class HybridEggClassifier:
 
     def _save_status(self, status: MLModelStatus) -> None:
         self._status = status
-        STATUS_PATH.write_text(status.model_dump_json(indent=2), encoding="utf-8")
+        self._atomic_write_text(STATUS_PATH, status.model_dump_json(indent=2))
 
     def _load_model_if_exists(self) -> None:
         if MODEL_PATH.exists():
@@ -113,17 +122,23 @@ class HybridEggClassifier:
             return self._cnn
         if self._cnn_failed:
             return None
-        try:
-            from torchvision import models
+        with self._cnn_lock:
+            if self._cnn is not None:
+                return self._cnn
+            if self._cnn_failed:
+                return None
+            try:
+                from torchvision import models
 
-            net = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
-            net.classifier = torch.nn.Identity()
-            net.eval()
-            self._cnn = net
-            return self._cnn
-        except Exception:
-            self._cnn_failed = True
-            return None
+                net = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
+                net.classifier = torch.nn.Identity()
+                net.to(self._cnn_device)
+                net.eval()
+                self._cnn = net
+                return self._cnn
+            except Exception:
+                self._cnn_failed = True
+                return None
 
     def extract_engineered_features(self, img_rgb: np.ndarray, egg: EggObject) -> np.ndarray:
         """Extract 34 domain-engineered H&E histology, yolk texture, smooth-nucleus, and shape features."""
@@ -132,12 +147,14 @@ class HybridEggClassifier:
         if len(poly) < 3:
             return np.zeros(ENG_DIM, dtype=np.float32)
 
-        x0, y0, bw, bh = cv2.boundingRect(poly)
-        x0 = max(0, x0)
-        y0 = max(0, y0)
-        x1 = min(W, x0 + bw)
-        y1 = min(H, y0 + bh)
-        bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+        raw_x0, raw_y0, raw_bw, raw_bh = cv2.boundingRect(poly)
+        x0 = max(0, raw_x0)
+        y0 = max(0, raw_y0)
+        x1 = min(W, raw_x0 + raw_bw)
+        y1 = min(H, raw_y0 + raw_bh)
+        if x1 <= x0 or y1 <= y0:
+            return np.zeros(ENG_DIM, dtype=np.float32)
+        bw, bh = x1 - x0, y1 - y0
 
         mask = np.zeros((bh, bw), dtype=np.uint8)
         cv2.fillPoly(mask, [poly - np.array([x0, y0])], 1)
@@ -178,7 +195,8 @@ class HybridEggClassifier:
             return np.sqrt(np.maximum(0.0, sq - mg * mg))
 
         ls_small = _local_std(9)[inner_sel]
-        ls_large = _local_std(17)[inner_sel]
+        ls17_full = _local_std(17)
+        ls_large = ls17_full[inner_sel]
 
         std9_p10, std9_p50, std9_p75 = np.percentile(ls_small, [10, 50, 75])
         std17_p10, std17_p25, std17_p50, std17_p75 = np.percentile(ls_large, [10, 25, 50, 75])
@@ -189,7 +207,6 @@ class HybridEggClassifier:
 
         # Smooth-patch candidate stats (germinal vesicle signature)
         std_thresh = min(38.0, max(12.0, 0.48 * float(std17_p75)))
-        ls17_full = _local_std(17)
         smooth = (inner == 1) & (ls17_full < std_thresh)
         close_k = max(9, min(19, int(round(min(bw, bh) * 0.03)) | 1))
         open_k = max(5, min(11, int(round(min(bw, bh) * 0.015)) | 1))
@@ -272,42 +289,85 @@ class HybridEggClassifier:
         )
         return np.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
 
-    def extract_cnn_embedding(self, img_rgb: np.ndarray, egg: EggObject) -> np.ndarray:
-        """Extract 576-dim MobileNetV3-Small embedding from masked 128x128 egg crop."""
-        net = self._get_cnn()
-        if net is None or len(egg.polygon) < 3:
-            return np.zeros(self._cnn_dim, dtype=np.float32)
-
+    def _prepare_cnn_tensor(self, img_rgb: np.ndarray, egg: EggObject) -> Optional[np.ndarray]:
+        """Build a normalized (3, 128, 128) float32 tensor for one egg, or None if out of bounds."""
+        if len(egg.polygon) < 3:
+            return None
         H, W = img_rgb.shape[:2]
         poly = np.round(np.array(egg.polygon, dtype=np.float64)).astype(np.int32)
-        x0, y0, bw, bh = cv2.boundingRect(poly)
-        pad = max(6, int(0.08 * max(bw, bh)))
-        x0 = max(0, x0 - pad)
-        y0 = max(0, y0 - pad)
-        x1 = min(W, x0 + bw + 2 * pad)
-        y1 = min(H, y0 + bh + 2 * pad)
-        cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+        raw_x0, raw_y0, raw_bw, raw_bh = cv2.boundingRect(poly)
+        pad = max(6, int(0.08 * max(raw_bw, raw_bh)))
+        x0 = max(0, raw_x0 - pad)
+        y0 = max(0, raw_y0 - pad)
+        x1 = min(W, raw_x0 + raw_bw + pad)
+        y1 = min(H, raw_y0 + raw_bh + pad)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        cw, ch = x1 - x0, y1 - y0
 
         crop = img_rgb[y0:y1, x0:x1].copy()
         mask = np.zeros((ch, cw), dtype=np.uint8)
         cv2.fillPoly(mask, [poly - np.array([x0, y0])], 1)
-        # Softly mute exterior background so neighboring eggs don't distract the CNN
         crop[mask == 0] = (0.35 * crop[mask == 0] + 0.65 * 225).astype(np.uint8)
 
         resized = cv2.resize(crop, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         norm = (resized - mean) / std
-        tensor = torch.from_numpy(norm.transpose(2, 0, 1)).unsqueeze(0)
+        return norm.transpose(2, 0, 1)
 
+    def extract_cnn_embedding(self, img_rgb: np.ndarray, egg: EggObject) -> np.ndarray:
+        """Extract 576-dim MobileNetV3-Small embedding from masked 128x128 egg crop."""
+        net = self._get_cnn()
+        if net is None:
+            return np.zeros(self._cnn_dim, dtype=np.float32)
+        arr = self._prepare_cnn_tensor(img_rgb, egg)
+        if arr is None:
+            return np.zeros(self._cnn_dim, dtype=np.float32)
+
+        tensor = torch.from_numpy(arr).unsqueeze(0).to(self._cnn_device)
         with torch.no_grad():
             emb = net(tensor).squeeze(0).cpu().numpy().astype(np.float32)
         return np.nan_to_num(emb, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def extract_cnn_embeddings_batch(self, img_rgb: np.ndarray, eggs: list[EggObject]) -> np.ndarray:
+        """Batched MobileNetV3-Small inference across all eggs on a slide."""
+        n = len(eggs)
+        out = np.zeros((n, self._cnn_dim), dtype=np.float32)
+        net = self._get_cnn()
+        if net is None or n == 0:
+            return out
+
+        valid_indices: list[int] = []
+        tensors: list[np.ndarray] = []
+        for idx, egg in enumerate(eggs):
+            arr = self._prepare_cnn_tensor(img_rgb, egg)
+            if arr is not None:
+                valid_indices.append(idx)
+                tensors.append(arr)
+        if not valid_indices:
+            return out
+
+        batch_size = 32
+        with torch.no_grad():
+            for start in range(0, len(tensors), batch_size):
+                chunk = np.stack(tensors[start : start + batch_size], axis=0)
+                t = torch.from_numpy(chunk).to(self._cnn_device)
+                embs = net(t).cpu().numpy().astype(np.float32)
+                embs = np.nan_to_num(embs, nan=0.0, posinf=0.0, neginf=0.0)
+                for j, emb in enumerate(embs):
+                    out[valid_indices[start + j]] = emb
+        return out
 
     def extract_hybrid_vector(self, img_rgb: np.ndarray, egg: EggObject) -> np.ndarray:
         eng = self.extract_engineered_features(img_rgb, egg)
         cnn = self.extract_cnn_embedding(img_rgb, egg)
         return np.concatenate([eng, cnn], axis=0)
+
+    def extract_hybrid_matrix(self, img_rgb: np.ndarray, eggs: list[EggObject]) -> np.ndarray:
+        engs = np.vstack([self.extract_engineered_features(img_rgb, egg) for egg in eggs]).astype(np.float32)
+        cnns = self.extract_cnn_embeddings_batch(img_rgb, eggs)
+        return np.hstack([engs, cnns]).astype(np.float32)
 
     # ---------------- Dataset Storage ----------------
 
@@ -321,30 +381,42 @@ class HybridEggClassifier:
                 meta = {}
         if FEATURES_NPZ_PATH.exists():
             try:
-                data = np.load(FEATURES_NPZ_PATH, allow_pickle=False)
-                for k in data.files:
-                    feats[k] = data[k]
+                with np.load(FEATURES_NPZ_PATH, allow_pickle=False) as data:
+                    for k in data.files:
+                        feats[k] = data[k]
             except Exception:
                 feats = {}
         return meta, feats
 
     def _save_dataset(self, meta: dict[str, dict], feats: dict[str, np.ndarray]) -> None:
-        SAMPLES_META_PATH.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        if feats:
-            np.savez_compressed(FEATURES_NPZ_PATH, **feats)
+        # Keep meta and feats strictly paired and write both atomically
+        paired_keys = [k for k in meta if k in feats]
+        clean_meta = {k: meta[k] for k in paired_keys}
+        clean_feats = {k: feats[k] for k in paired_keys}
+        if clean_feats:
+            tmp_npz = FEATURES_NPZ_PATH.with_name(f"features.{os.getpid()}.{threading.get_ident()}.tmp.npz")
+            np.savez_compressed(tmp_npz, **clean_feats)
+            os.replace(tmp_npz, FEATURES_NPZ_PATH)
         elif FEATURES_NPZ_PATH.exists():
             FEATURES_NPZ_PATH.unlink()
+        self._atomic_write_text(SAMPLES_META_PATH, json.dumps(clean_meta, indent=2))
+
+    def _count_valid_samples(self, meta: dict[str, dict], feats: dict[str, np.ndarray]) -> tuple[int, dict[str, int]]:
+        counts = {c: 0 for c in CLASSES}
+        total = 0
+        for k, v in meta.items():
+            lbl = v.get("label")
+            if k in feats and lbl in counts:
+                counts[lbl] += 1
+                total += 1
+        return total, counts
 
     def _compute_untrained_status(self) -> MLModelStatus:
-        meta, _ = self._load_dataset()
-        counts = {c: 0 for c in CLASSES}
-        for v in meta.values():
-            lbl = v.get("label")
-            if lbl in counts:
-                counts[lbl] += 1
+        meta, feats = self._load_dataset()
+        total, counts = self._count_valid_samples(meta, feats)
         return MLModelStatus(
             trained=self._pipeline is not None,
-            total_samples=len(meta),
+            total_samples=total,
             class_counts=counts,
             cv_accuracy=None,
             cv_macro_f1=None,
@@ -355,13 +427,9 @@ class HybridEggClassifier:
 
     def get_status(self) -> MLModelStatus:
         with self._lock:
-            meta, _ = self._load_dataset()
-            counts = {c: 0 for c in CLASSES}
-            for v in meta.values():
-                lbl = v.get("label")
-                if lbl in counts:
-                    counts[lbl] += 1
-            self._status.total_samples = len(meta)
+            meta, feats = self._load_dataset()
+            total, counts = self._count_valid_samples(meta, feats)
+            self._status.total_samples = total
             self._status.class_counts = counts
             self._status.trained = self._pipeline is not None
             return self._status
@@ -390,6 +458,79 @@ class HybridEggClassifier:
             self._save_dataset(meta, feats)
         return self.get_status()
 
+    def remove_egg_sample(self, project_id: str, slide_id: str, egg_id: int) -> None:
+        """Remove a single egg's cached ML training sample if present."""
+        key = f"{project_id}__{slide_id}__egg{egg_id}"
+        with self._lock:
+            meta, feats = self._load_dataset()
+            if key in meta or key in feats:
+                meta.pop(key, None)
+                feats.pop(key, None)
+                self._save_dataset(meta, feats)
+
+    def remove_slide_samples(self, project_id: str, slide_id: str) -> None:
+        """Remove all cached ML training samples belonging to a slide."""
+        prefix = f"{project_id}__{slide_id}__"
+        with self._lock:
+            meta, feats = self._load_dataset()
+            keys = [k for k in set(meta) | set(feats) if k.startswith(prefix)]
+            if keys:
+                for k in keys:
+                    meta.pop(k, None)
+                    feats.pop(k, None)
+                self._save_dataset(meta, feats)
+
+    def remove_project_samples(self, project_id: str) -> None:
+        """Remove all cached ML training samples belonging to a project."""
+        prefix = f"{project_id}__"
+        with self._lock:
+            meta, feats = self._load_dataset()
+            keys = [k for k in set(meta) | set(feats) if k.startswith(prefix)]
+            if keys:
+                for k in keys:
+                    meta.pop(k, None)
+                    feats.pop(k, None)
+                self._save_dataset(meta, feats)
+
+    def sync_slide_samples(
+        self,
+        project_id: str,
+        slide_id: str,
+        eggs: list[EggObject],
+        img_rgb: Optional[np.ndarray] = None,
+    ) -> None:
+        """Reconcile cached ML samples for a slide after restore/undo/scale/polygon updates."""
+        prefix = f"{project_id}__{slide_id}__"
+        labeled_eggs = [e for e in eggs if e.human_label in CLASSES]
+        new_vecs: dict[str, tuple[EggObject, np.ndarray]] = {}
+        if img_rgb is not None and labeled_eggs:
+            mat = self.extract_hybrid_matrix(img_rgb, labeled_eggs)
+            for egg, vec in zip(labeled_eggs, mat):
+                new_vecs[f"{prefix}egg{egg.id}"] = (egg, vec)
+
+        with self._lock:
+            meta, feats = self._load_dataset()
+            changed = False
+            for k in list(set(meta) | set(feats)):
+                if k.startswith(prefix):
+                    if k not in new_vecs and (img_rgb is not None or k not in {f"{prefix}egg{e.id}" for e in labeled_eggs}):
+                        meta.pop(k, None)
+                        feats.pop(k, None)
+                        changed = True
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for k, (egg, vec) in new_vecs.items():
+                meta[k] = {
+                    "project_id": project_id,
+                    "slide_id": slide_id,
+                    "egg_id": egg.id,
+                    "label": egg.human_label,
+                    "updated_at": now_iso,
+                }
+                feats[k] = vec
+                changed = True
+            if changed:
+                self._save_dataset(meta, feats)
+
     def train(self) -> MLModelStatus:
         """Train the global Hybrid Random Forest classifier and compute stratified CV metrics."""
         with self._lock:
@@ -412,6 +553,10 @@ class HybridEggClassifier:
             X = np.vstack(X_list).astype(np.float32)
             y = np.array(y_list)
 
+            min_cls_cnt = min(counts[c] for c in present_classes)
+            # Avoid 0% CV recall on 2-3 sample minority classes where each training fold has only 1 sample
+            min_leaf = 1 if min_cls_cnt < 4 else 2
+
             pipeline = Pipeline(
                 [
                     ("proj", HybridFeatureProjector(eng_dim=ENG_DIM, max_pca_components=16)),
@@ -420,7 +565,7 @@ class HybridEggClassifier:
                         RandomForestClassifier(
                             n_estimators=220,
                             max_depth=10,
-                            min_samples_leaf=2,
+                            min_samples_leaf=min_leaf,
                             class_weight="balanced_subsample",
                             random_state=42,
                             n_jobs=-1,
@@ -429,8 +574,7 @@ class HybridEggClassifier:
                 ]
             )
 
-            # Leak-free stratified cross-validation (only on classes with >=2 samples)
-            min_cls_cnt = min(counts[c] for c in present_classes)
+            # Leak-free stratified cross-validation (on classes with >= 2 samples)
             cv_acc: Optional[float] = None
             cv_f1: Optional[float] = None
             if min_cls_cnt >= 2:
@@ -445,7 +589,9 @@ class HybridEggClassifier:
 
             pipeline.fit(X, y)
             classes = list(pipeline.classes_)
-            joblib.dump({"pipeline": pipeline, "classes": classes}, MODEL_PATH)
+            tmp_model = MODEL_PATH.with_name(f"model.{os.getpid()}.{threading.get_ident()}.tmp.joblib")
+            joblib.dump({"pipeline": pipeline, "classes": classes}, tmp_model)
+            os.replace(tmp_model, MODEL_PATH)
             self._pipeline = pipeline
             self._classes = classes
 
@@ -483,17 +629,20 @@ class HybridEggClassifier:
             classes = list(self._classes)
 
         if pipeline is None or not classes:
-            # Untrained fallback: use heuristic has_nucleus
+            # Untrained fallback: preserve human labels, otherwise restore heuristic nucleus state
             for egg in eggs:
-                egg.ml_class = "oocyte_nucleus" if egg.has_nucleus else "oocyte_no_nucleus"
+                if egg.human_label is not None:
+                    egg.has_nucleus = egg.human_label == "oocyte_nucleus"
+                    egg.ml_class = egg.human_label
+                else:
+                    egg.has_nucleus = bool(egg.nucleus_polygon) or egg.has_nucleus
+                    egg.ml_class = "oocyte_nucleus" if egg.has_nucleus else "oocyte_no_nucleus"
                 egg.ml_confidence = None
                 egg.ml_probs = {}
                 egg.is_uncertain = False
             return eggs
 
-        vecs = np.vstack([self.extract_hybrid_vector(img_rgb, egg) for egg in eggs]).astype(
-            np.float32
-        )
+        vecs = self.extract_hybrid_matrix(img_rgb, eggs)
         probs = pipeline.predict_proba(vecs)
 
         for egg, p_row in zip(eggs, probs):
@@ -507,7 +656,11 @@ class HybridEggClassifier:
             egg.ml_class = best_cls  # type: ignore[assignment]
             egg.ml_confidence = round(best_conf, 4)
             egg.ml_probs = prob_map
-            egg.has_nucleus = best_cls == "oocyte_nucleus"
+            # Never overwrite human-verified has_nucleus
+            if egg.human_label is None:
+                egg.has_nucleus = best_cls == "oocyte_nucleus"
+            else:
+                egg.has_nucleus = egg.human_label == "oocyte_nucleus"
             # Flag unlabeled uncertain eggs for active-learning review
             egg.is_uncertain = (egg.human_label is None) and (
                 best_conf < 0.72 or margin < 0.25
